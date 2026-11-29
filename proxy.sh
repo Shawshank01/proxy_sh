@@ -19,7 +19,7 @@ set -euo pipefail
 #
 
 # --- Configuration & Colors ---
-SCRIPT_VERSION="7.3.3"
+SCRIPT_VERSION="7.3.5"
 DEFAULT_UUIDS=1
 DEFAULT_SHORTIDS=1
 DEFAULT_SS_USERS=1
@@ -710,10 +710,8 @@ release_version_lock_if_needed() {
 		mv "$tmp_file" "$dir/docker-compose.yml" || return 1
 
 		echo "Recreating container with latest image..."
-		if (cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" pull) &&
-			{ [[ "$dir" != hysteria ]] || checkpoint_hysteria_traffic; } &&
-			(cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d) &&
-			{ [[ "$dir" != hysteria ]] || wait_for_hysteria; }; then
+		if (cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" pull &&
+			$SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d); then
 			rm -f "$backup_file"
 			echo -e "${GREEN}Reset to latest version successfully.${NC}"
 			return 2
@@ -761,11 +759,7 @@ update_container() {
 		return 1
 	fi
 
-	if [[ "$compose_dir" == hysteria ]]; then
-		checkpoint_hysteria_traffic
-	fi
-	if ! (cd "$compose_dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d) ||
-		{ [[ "$compose_dir" == hysteria ]] && ! wait_for_hysteria; }; then
+	if ! (cd "$compose_dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d); then
 		echo -e "${RED}Failed to update ${container_name}.${NC}"
 		return 1
 	fi
@@ -813,9 +807,9 @@ compose_service_image() {
 	' "$config"
 }
 
-start_xray_image() {
-	local image_id=$1 mode=$2
-	shift 2
+start_compose_service_image() {
+	local service=$1 image_id=$2 mode=$3
+	shift 3
 	local -a pull_options=()
 	if $SUDO "${DOCKER_COMPOSE_CMD[@]}" up --help | awk '/--pull / { supported = 1 } END { exit !supported }'; then
 		pull_options=(--pull never)
@@ -825,8 +819,19 @@ start_xray_image() {
 	{
 		# Compose v1 requires compatible version headers in merged files.
 		awk '/^version:/ { print; exit }' docker-compose.yml
-		printf 'services:\n  xray:\n    image: "%s"\n' "$image_id"
-	} | $SUDO "${DOCKER_COMPOSE_CMD[@]}" "$@" -f - up "$mode" --no-deps --no-build --force-recreate "${pull_options[@]}" xray
+		printf 'services:\n  %s:\n    image: "%s"\n' "$service" "$image_id"
+	} | $SUDO "${DOCKER_COMPOSE_CMD[@]}" "$@" -f - up "$mode" --no-deps --no-build --force-recreate "${pull_options[@]}" "$service"
+}
+
+validate_xray_config() {
+	local image_id=$1 config_file=$2
+	# The Compose service reads its owner-only configuration as root.
+	if ! $SUDO docker run --rm --network none --user 0:0 --entrypoint xray \
+		-v "$config_file:/etc/xray/config.json:ro" "$image_id" \
+		run -test -c /etc/xray/config.json; then
+		echo -e "${RED}The target Xray image rejected the configuration.${NC}" >&2
+		return 1
+	fi
 }
 
 wait_for_xray_image() {
@@ -870,55 +875,67 @@ wait_for_xray_image() {
 	return 1
 }
 
-finish_xray_image_change() {
-	# The EXIT trap runs inside apply_xray_image_change and holds its quota lock.
+wait_for_proxy_image() {
+	local service=$1 image_id=$2
+	case $service in
+	xray) wait_for_xray_image "$image_id" server.jsonc ;;
+	hysteria) (cd .. && wait_for_hysteria "$image_id") ;;
+	esac
+}
+
+finish_proxy_image_change() {
+	# The EXIT trap runs inside apply_proxy_image_change and holds the quota lock.
 	local rc=$1 restored=1
 	if [[ "$rollback_needed" -eq 1 ]]; then
-		echo -e "${YELLOW}Restoring the previous Xray deployment...${NC}" >&2
+		echo -e "${YELLOW}Restoring the previous $service_name deployment...${NC}" >&2
 		if [[ "$compose_changed" -eq 1 ]]; then
 			cp -p "$work_dir/docker-compose.yml" "$work_dir/restore-compose.yml" &&
 				mv -f "$work_dir/restore-compose.yml" docker-compose.yml || restored=0
 		fi
 		if [[ "$restored" -eq 1 && "$launch_attempted" -eq 1 ]]; then
 			if [[ -z "$old_image" ]]; then
-				$SUDO "${DOCKER_COMPOSE_CMD[@]}" "${compose_files[@]}" rm --stop --force xray || restored=0
+				$SUDO "${DOCKER_COMPOSE_CMD[@]}" "${compose_files[@]}" rm --stop --force "$service" || restored=0
 			elif [[ "$old_running" == "true" ]]; then
-				start_xray_image "$old_image" -d "${compose_files[@]}" &&
-					wait_for_xray_image "$old_image" server.jsonc || restored=0
+				start_compose_service_image "$service" "$old_image" -d "${compose_files[@]}" &&
+					wait_for_proxy_image "$service" "$old_image" || restored=0
 			else
-				start_xray_image "$old_image" --no-start "${compose_files[@]}" &&
-					[[ "$($SUDO docker inspect --type container -f '{{.Image}} {{.State.Running}}' xray_server)" == "$old_image false" ]] || restored=0
+				start_compose_service_image "$service" "$old_image" --no-start "${compose_files[@]}" &&
+					[[ "$($SUDO docker inspect --type container -f '{{.Image}} {{.State.Running}}' "$container_name")" == "$old_image false" ]] || restored=0
 			fi
 		fi
 
 		if [[ "$restored" -ne 1 ]]; then
-			echo -e "${RED}Xray rollback failed. Recovery details are in $work_dir.${NC}" >&2
+			echo -e "${RED}$service_name rollback failed. Recovery details are in $work_dir.${NC}" >&2
 			return 1
 		fi
-		echo -e "${YELLOW}Previous Xray configuration and container state restored.${NC}" >&2
+		echo -e "${YELLOW}Previous $service_name configuration and container state restored.${NC}" >&2
 	fi
 
 	rm -rf -- "$work_dir"
 	return "$rc"
 }
 
-apply_xray_image_change() (
-	local target_image=$1 require_existing=$2
+apply_proxy_image_change() (
+	local service=$1 service_name=$2 container_name=$3 target_image=$4 require_existing=$5
 	local container_id old_state old_image="" old_running="" target_id work_dir
 	local rollback_needed=0 launch_attempted=0 compose_changed=0 override
 	local -a compose_files=(-f docker-compose.yml)
-	cd xray || return 1
-	if [[ ! -f docker-compose.yml || ! -f server.jsonc ]]; then
-		echo -e "${RED}Xray requires both docker-compose.yml and server.jsonc.${NC}" >&2
+	cd "$service" || return 1
+	if [[ ! -f docker-compose.yml ]]; then
+		echo -e "${RED}$service_name requires docker-compose.yml.${NC}" >&2
+		return 1
+	fi
+	if [[ "$service" == xray && ! -f server.jsonc ]]; then
+		echo -e "${RED}Xray requires server.jsonc.${NC}" >&2
 		return 1
 	fi
 
-	container_id=$($SUDO docker ps -a -q -f 'name=^/xray_server$') || return 1
+	container_id=$($SUDO docker ps -a -q -f "name=^/${container_name}\$") || return 1
 	if [[ -n "$container_id" ]]; then
 		old_state=$($SUDO docker inspect --type container -f '{{.Image}} {{.State.Running}}' "$container_id") || return 1
 		read -r old_image old_running <<<"$old_state"
 	elif [[ "$require_existing" -eq 1 ]]; then
-		echo -e "${RED}Container 'xray_server' not found. Cannot update.${NC}" >&2
+		echo -e "${RED}Container '$container_name' not found. Cannot update.${NC}" >&2
 		return 1
 	fi
 
@@ -936,53 +953,64 @@ apply_xray_image_change() (
 	# Same-filesystem staging keeps each replacement atomic and allows recovery
 	# files to survive a failed rollback or loss of power.
 	work_dir=$(mktemp -d "$PWD/.update.XXXXXX") || return 1
-	trap 'finish_xray_image_change "$?"' EXIT
+	trap 'finish_proxy_image_change "$?"' EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 
 	printf '%s\n' "${old_image:-none}" >"$work_dir/previous-image" || return 1
 	cp -p docker-compose.yml "$work_dir/docker-compose.yml" || return 1
-	cp -p server.jsonc "$work_dir/server.jsonc" || return 1
-	if ! compose_service_image xray "$work_dir/docker-compose.yml" "$target_image" >"$work_dir/next-compose.yml"; then
-		echo -e "${RED}Could not find exactly one image key for the xray service.${NC}" >&2
+	if ! compose_service_image "$service" "$work_dir/docker-compose.yml" "$target_image" >"$work_dir/next-compose.yml"; then
+		echo -e "${RED}Could not find exactly one image key for the $service service.${NC}" >&2
 		return 1
 	fi
 	apply_preserved_file_metadata docker-compose.yml "$work_dir/next-compose.yml"
 
-	# The managed Compose service reads the bind mount as root. Match it
-	# here so validation also works with owner-only configuration files.
-	if ! $SUDO docker run --rm --network none --user 0:0 --entrypoint xray \
-		-v "$work_dir/server.jsonc:/etc/xray/config.json:ro" "$target_id" \
-		run -test -c /etc/xray/config.json; then
-		echo -e "${RED}The target Xray image rejected the configuration.${NC}" >&2
-		return 1
+	if [[ "$service" == xray ]]; then
+		cp -p server.jsonc "$work_dir/server.jsonc" &&
+			validate_xray_config "$target_id" "$work_dir/server.jsonc" || return 1
 	fi
 
 	cmp -s docker-compose.yml "$work_dir/next-compose.yml" || compose_changed=1
 	if [[ "$old_image" == "$target_id" && "$old_running" == "true" && "$compose_changed" -eq 0 ]] &&
-		wait_for_xray_image "$target_id" server.jsonc; then
-		echo -e "${GREEN}Xray is already running the requested image and configuration.${NC}"
+		wait_for_proxy_image "$service" "$target_id"; then
+		echo -e "${GREEN}$service_name is already running the requested image and configuration.${NC}"
 		return 0
 	fi
 
-	(cd .. && checkpoint_xray_quota_usage)
+	if [[ "$old_running" == true ]]; then
+		case $service in
+		xray) (cd .. && checkpoint_xray_quota_usage) || return 1 ;;
+		hysteria)
+			if ! (cd .. && checkpoint_hysteria_traffic strict); then
+				echo "Could not save Hysteria 2 traffic before switching images. Update cancelled." >&2
+				return 1
+			fi
+			;;
+		esac
+	fi
 	rollback_needed=1
 	if [[ "$compose_changed" -eq 1 ]]; then
 		mv -f "$work_dir/next-compose.yml" docker-compose.yml || return 1
 	fi
 	launch_attempted=1
-	if ! start_xray_image "$target_id" -d "${compose_files[@]}" || ! wait_for_xray_image "$target_id" server.jsonc; then
-		echo -e "${RED}The updated Xray container failed to start or become ready.${NC}" >&2
+	if ! start_compose_service_image "$service" "$target_id" -d "${compose_files[@]}" ||
+		! wait_for_proxy_image "$service" "$target_id"; then
+		echo -e "${RED}The updated $service_name container failed to start or become ready.${NC}" >&2
 		return 1
 	fi
 
 	rollback_needed=0
-	echo -e "${GREEN}Xray is ready on $target_image.${NC}"
+	echo -e "${GREEN}$service_name is ready on $target_image.${NC}"
 )
 
 change_xray_image() {
 	ensure_docker_compose && ensure_jq || return 1
-	with_xray_quota_lock apply_xray_image_change "$@"
+	with_xray_quota_lock apply_proxy_image_change xray Xray xray_server "$@"
+}
+
+change_hysteria_image() {
+	ensure_docker_compose || return 1
+	with_hysteria_quota_lock apply_proxy_image_change hysteria "Hysteria 2" hysteria "$@"
 }
 
 update_xray() {
@@ -994,7 +1022,7 @@ update_shadowsocks() {
 }
 
 update_hysteria() {
-	update_container "hysteria" "hysteria" "${HYSTERIA_DOCKER_IMAGE%%:*}" "latest"
+	change_hysteria_image "$HYSTERIA_DOCKER_IMAGE" 1
 }
 
 change_container_version() {
@@ -1068,6 +1096,10 @@ change_container_version() {
 		change_xray_image "${base_image}:${target_version}" 0
 		return
 	fi
+	if [[ "$dir" == "hysteria" ]]; then
+		change_hysteria_image "${base_image}:${target_version}" 0
+		return
+	fi
 
 	local new_image="$base_image"
 	if [[ "$target_version" != "latest" ]]; then
@@ -1094,10 +1126,8 @@ change_container_version() {
 	mv "$tmp_file" "$dir/docker-compose.yml" || return 1
 
 	echo "Pulling new image version..."
-	if (cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" pull) &&
-		{ [[ "$dir" != hysteria ]] || checkpoint_hysteria_traffic; } &&
-		(cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d) &&
-		{ [[ "$dir" != hysteria ]] || wait_for_hysteria; }; then
+	if (cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" pull &&
+		$SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d); then
 		rm -f "$backup_file"
 		echo -e "${GREEN}Successfully changed version to: ${target_version}${NC}"
 		return 0
@@ -1385,6 +1415,7 @@ is_chinese_domain() {
 }
 
 prompt_reality_target() {
+	local probe_image=${1:-$XRAY_DOCKER_IMAGE}
 	local REALITY_DOMAIN REALITY_DOMAIN_CLEAN PING_HOST probe_port probe_target DOMAIN_WARNING china_confirm PING_OUTPUT VALIDATION_ERRORS CURL_H2_HEADERS force_continue use_domain
 	local ALLOWED_DOMAINS DROPPED_WILDCARDS SEEN_DOMAINS domain SERVER_NAMES_INPUT sni_input_arr sni_entry
 	local ping_lower d wd inc_aux sni_choice i
@@ -1435,7 +1466,7 @@ prompt_reality_target() {
 
 		echo "Running xray tls ping for $probe_target..."
 		VALIDATION_ERRORS=0
-		PING_OUTPUT=$($SUDO docker run --rm "$XRAY_DOCKER_IMAGE" tls ping "$probe_target" 2>&1) || VALIDATION_ERRORS=1
+		PING_OUTPUT=$($SUDO docker run --rm "$probe_image" tls ping "$probe_target" 2>&1) || VALIDATION_ERRORS=1
 		echo "----- tls ping output -----"
 		echo "$PING_OUTPUT"
 		echo "---------------------------"
@@ -1610,14 +1641,27 @@ install_xray() (
 	local REALITY_FALLBACK_ADDRESS REALITY_FALLBACK_PORT
 	local enable_ipv6 LISTEN_ADDR client_pairs idx shortids_json server_names_json clients_json
 	local SERVER_ADDR REMARKS SNI_DOMAIN TARGET_VALUE LINKS link server_uri_host sni_url public_key_url xhttp_path_url fragment_url start_confirm
+	local deployment_directory staging container_id image_id
 
 	echo -e "${YELLOW}Starting Xray VLESS-XHTTP-Reality installation...${NC}"
 
-	ensure_service_dir "xray" || return 1
-	cd xray || return 1
+	if [[ -e xray || -L xray ]]; then
+		if [[ -f xray/docker-compose.yml && -f xray/server.jsonc ]]; then
+			echo "An Xray deployment already exists. Choose Restore deployment from existing config."
+		else
+			echo "The xray path already exists. Move it aside before starting a fresh installation."
+		fi
+		return 1
+	fi
+	container_id=$($SUDO docker ps -a -q -f 'name=^/xray_server$') || return 1
+	if [[ -n "$container_id" ]]; then
+		echo "An Xray container already exists. Locate its deployment before installing again."
+		return 1
+	fi
 
 	echo "Pulling $XRAY_DOCKER_IMAGE image..."
 	$SUDO docker pull "$XRAY_DOCKER_IMAGE" || return 1
+	image_id=$($SUDO docker image inspect -f '{{.Id}}' "$XRAY_DOCKER_IMAGE") || return 1
 
 	read -p "How many users do you need? [Default: $DEFAULT_UUIDS]: " num_uuids || return 1
 	num_uuids=${num_uuids:-$DEFAULT_UUIDS}
@@ -1631,28 +1675,22 @@ install_xray() (
 
 	# Generate keys and IDs
 	echo "Generating keys and IDs..."
-	KEYS=$($SUDO docker run --rm "$XRAY_DOCKER_IMAGE" x25519) || return 1
+	KEYS=$($SUDO docker run --rm "$image_id" x25519) || return 1
 	PRIVATE_KEY=$(echo "$KEYS" | awk -F': *' 'tolower($0) ~ /private[[:space:]]*key/ {gsub(/\r/, "", $2); print $2; exit}')
 	PUBLIC_KEY=$(echo "$KEYS" | awk -F': *' 'tolower($0) ~ /(public[[:space:]]*key|password)/ {gsub(/\r/, "", $2); print $2; exit}')
 
 	if [[ -z "$PRIVATE_KEY" ]]; then
-		echo -e "${RED}Failed to parse x25519 private key. Command output:${NC}"
-		echo "$KEYS"
+		echo -e "${RED}Failed to parse x25519 private key.${NC}" >&2
 		return 1
 	fi
 
 	if [[ -z "$PUBLIC_KEY" ]]; then
-		DERIVED=$($SUDO docker run --rm "$XRAY_DOCKER_IMAGE" x25519 -i "$PRIVATE_KEY") || return 1
+		DERIVED=$($SUDO docker run --rm "$image_id" x25519 -i "$PRIVATE_KEY") || return 1
 		PUBLIC_KEY=$(echo "$DERIVED" | awk -F': *' 'tolower($0) ~ /(public[[:space:]]*key|password)/ {gsub(/\r/, "", $2); print $2; exit}')
 	fi
 
 	if [[ -z "$PUBLIC_KEY" ]]; then
-		echo -e "${RED}Failed to derive x25519 public key. Command output:${NC}"
-		if [[ -n "$DERIVED" ]]; then
-			echo "$DERIVED"
-		else
-			echo "$KEYS"
-		fi
+		echo -e "${RED}Failed to derive x25519 public key.${NC}" >&2
 		return 1
 	fi
 
@@ -1759,7 +1797,7 @@ install_xray() (
 
 	REALITY_TARGET=""
 	REALITY_SERVER_NAMES=()
-	prompt_reality_target || return 1
+	prompt_reality_target "$image_id" || return 1
 
 	# Keep the REALITY fallback target behind a loopback-only Tunnel. This prevents
 	# failed REALITY handshakes from directly exposing a configurable egress target.
@@ -1803,6 +1841,14 @@ install_xray() (
 			;;
 		esac
 	done
+
+	umask 077
+	deployment_directory=$(pwd -P) || return 1
+	staging=$(mktemp -d "$deployment_directory/.xray.XXXXXX") || return 1
+	trap 'if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	cd -- "$staging" || return 1
 
 	cat >docker-compose.yml <<EOL || return 1
 services:
@@ -2013,15 +2059,6 @@ EOL
         ]
       }' >server.jsonc || return 1
 
-	echo -e "${GREEN}Configuration files created successfully!${NC}"
-	echo "--- docker-compose.yml ---"
-	cat docker-compose.yml
-	echo "--------------------------"
-	echo "--- server.jsonc ---"
-	cat server.jsonc
-	echo "--------------------"
-	echo -e "${YELLOW}Public Key: $PUBLIC_KEY${NC}"
-
 	# Prompt for server IP/domain and remarks
 	while true; do
 		read -p "Enter your server IP address or domain: " SERVER_ADDR || return 1
@@ -2043,7 +2080,6 @@ EOL
 	fi
 
 	# Generate links using the shared server shortIds
-	echo -e "\n${GREEN}VLESS Links:${NC}"
 	LINKS=""
 	local server_uri_host sni_url public_key_url xhttp_path_url
 	server_uri_host=$(format_uri_host "$SERVER_ADDR")
@@ -2059,8 +2095,6 @@ EOL
 
 		for shortid in "${SERVER_SHORTIDS[@]}"; do
 			link="vless://$uuid@$server_uri_host:443?security=reality&sni=$sni_url&fp=chrome&pbk=$public_key_url&sid=$shortid&type=xhttp&path=$xhttp_path_url#${fragment_url}"
-			echo "$link"
-			echo
 			if [[ -n "$LINKS" ]]; then
 				LINKS+="\n"
 			fi
@@ -2068,10 +2102,7 @@ EOL
 		done
 	done
 
-	umask 077
-	echo -e "\nSaving links to vless_links.txt..."
 	printf "%b" "$LINKS" >vless_links.txt || return 1
-	echo "Links saved successfully!"
 
 	cat >user_limits.conf <<EOL || return 1
 TIMEZONE=$QUOTA_TIMEZONE
@@ -2079,19 +2110,31 @@ EOL
 
 	write_quota_db_file user_limits.db "$QUOTA_DB_LINES" "# quota-sample||$now_epoch" "" || return 1
 
-	echo -e "${GREEN}Saved quota metadata:${NC} xray/user_limits.conf, xray/user_limits.db"
+	read -r -p "Save the deployment and start Xray on port 443? [Y/n]: " start_confirm || return 1
+	case ${start_confirm:-y} in
+	y|Y) ;;
+	*) return 0 ;;
+	esac
+	validate_xray_config "$image_id" "$staging/server.jsonc" || return 1
 
-	read -p "Is the configuration correct? Do you want to start the container? [Y/n]: " start_confirm || return 1
-	if [[ -z "$start_confirm" || "$start_confirm" == "y" || "$start_confirm" == "Y" ]]; then
-		$SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d || return 1
-		echo -e "${GREEN}Xray container has been started!${NC}"
-		echo "Remember to open port 443 (TCP & UDP) in your server's firewall."
-
-		prompt_install_quota_scheduler "$has_quota_limits"
-	else
-		echo -e "${RED}Container start cancelled.${NC}"
+	cd -- "$deployment_directory" || return 1
+	mv -nT -- "$staging" xray || return 1
+	if [[ -d "$staging" ]]; then
+		echo "An Xray deployment was created in another session." >&2
+		return 1
 	fi
+	staging=""
 
+	if ! (cd xray && start_compose_service_image xray "$image_id" -d -f docker-compose.yml &&
+		wait_for_xray_image "$image_id" server.jsonc); then
+		echo "Xray settings were saved. After fixing startup, choose Restore deployment from existing config." >&2
+		$SUDO docker logs --tail 15 xray_server >&2 || true
+		return 1
+	fi
+	echo -e "${GREEN}Xray is running.${NC}"
+	echo "Remember to open port 443 (TCP & UDP) in your server's firewall."
+	show_links
+	prompt_install_quota_scheduler "$has_quota_limits"
 )
 
 change_xray_reality_target() {
@@ -2689,21 +2732,24 @@ prompt_hysteria_billing_anchor() {
 }
 
 wait_for_hysteria() {
-	local attempt attempts=15 status started logs
-	# A deployment with geo rules can download both databases at startup.
-	[[ ! -d hysteria/geo ]] || attempts=60
+	local expected_image=${1:-} attempt attempts=15 state image status started logs previous_started=""
+	[[ ! -d hysteria/config/geo && ! -d hysteria/geo ]] || attempts=60
 	for ((attempt = 0; attempt < attempts; attempt++)); do
-		read -r status started < <($SUDO docker inspect --type container \
-			-f '{{.State.Status}} {{.State.StartedAt}}' hysteria) || break
-		if [[ "$status" == running ]]; then
-			logs=$($SUDO docker logs --since "$started" hysteria 2>&1) || break
-			if [[ "$logs" == *'server up and running'* ]]; then
+		state=$(timeout 3s $SUDO docker inspect --type container \
+			-f '{{.Image}} {{.State.Status}} {{.State.StartedAt}}' hysteria) || break
+		read -r image status started <<<"$state"
+		if [[ "$status" == running && -n "$started" && (-z "$expected_image" || "$image" == "$expected_image") ]]; then
+			logs=$(timeout 3s $SUDO docker logs --since "$started" hysteria 2>&1) || break
+			if [[ "$logs" == *'server up and running'* && "$started" == "$previous_started" ]]; then
 				return 0
 			fi
+			previous_started=$started
+		else
+			previous_started=""
 		fi
 		sleep 1
 	done
-	$SUDO docker logs --tail 15 hysteria >&2
+	timeout 3s $SUDO docker logs --tail 15 hysteria >&2
 	echo -e "${RED}Hysteria 2 did not report startup. Check the container logs above.${NC}" >&2
 	return 1
 }
@@ -3960,9 +4006,14 @@ sample_hysteria_traffic() (
 )
 
 checkpoint_hysteria_traffic() {
+	local mode=${1:-}
 	[[ -f hysteria/config/hysteria.yaml ]] || return 0
 	if [[ -f hysteria/config/user_limits.db ]]; then
 		local quota_data_dir=hysteria/config
+		if [[ "$mode" == strict ]]; then
+			with_proxy_quota_lock refresh_xray_quota_accounting strict
+			return
+		fi
 		with_proxy_quota_lock checkpoint_xray_quota_usage
 		return
 	fi
@@ -3970,6 +4021,7 @@ checkpoint_hysteria_traffic() {
 	read -r address secret < <(read_hysteria_traffic_endpoint) || return 0
 	if ! sample_hysteria_traffic "$address" "$secret"; then
 		echo "Could not refresh Hysteria 2 traffic. Showing the last saved sample if available." >&2
+		[[ "$mode" != strict ]] || return 1
 	fi
 }
 
