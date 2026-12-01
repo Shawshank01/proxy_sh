@@ -19,7 +19,7 @@ set -euo pipefail
 #
 
 # --- Configuration & Colors ---
-SCRIPT_VERSION="7.3.5"
+SCRIPT_VERSION="7.3.6"
 DEFAULT_UUIDS=1
 DEFAULT_SHORTIDS=1
 DEFAULT_SS_USERS=1
@@ -1010,7 +1010,15 @@ change_xray_image() {
 
 change_hysteria_image() {
 	ensure_docker_compose || return 1
-	with_hysteria_quota_lock apply_proxy_image_change hysteria "Hysteria 2" hysteria "$@"
+	with_hysteria_quota_lock apply_proxy_image_change hysteria "Hysteria 2" hysteria "$@" || return
+
+	local version
+	if version=$(timeout 5s $SUDO docker exec hysteria hysteria version 2>/dev/null |
+		awk '$1 == "Version:" && NF > 1 { print $2 }') && [[ -n "$version" ]]; then
+		printf 'Hysteria 2 version: %s\n' "$version"
+	else
+		echo -e "${YELLOW}Could not read the running Hysteria 2 version.${NC}" >&2
+	fi
 }
 
 update_xray() {
@@ -6277,9 +6285,8 @@ run_main_menu() {
 				echo "1) Xray"
 				echo "2) Hysteria 2"
 				echo "3) Shadowsocks"
-				echo "4) Xray and Shadowsocks"
 				echo "0) Back"
-				read -r -p "Enter your choice [0-4]: " update_choice || return 0
+				read -r -p "Enter your choice [0-3]: " update_choice || return 0
 				case $update_choice in
 				1)
 					update_xray || true
@@ -6288,10 +6295,6 @@ run_main_menu() {
 					update_hysteria || true
 					;;
 				3)
-					update_shadowsocks || true
-					;;
-				4)
-					update_xray || true
 					update_shadowsocks || true
 					;;
 				0) ;;

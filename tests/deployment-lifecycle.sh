@@ -76,7 +76,12 @@ logs)
 	echo 'server up and running'
 	;;
 exec)
-	[[ "$*" == *'xray api statsquery'* ]]
+	if [[ "$*" == 'exec hysteria hysteria version' ]]; then
+		[[ "$(cat image running)" == $'sha256:new\ntrue' && ! -e fail-version-query ]]
+		printf 'Hysteria 2 banner\nVersion:\tv2.14.0\nBuildType:\trelease\n'
+	else
+		[[ "$*" == *'xray api statsquery'* ]]
+	fi
 	;;
 *) exit 1 ;;
 esac
@@ -230,9 +235,22 @@ if grep -q '^up ' events; then fail 'Hysteria 2 restarted after a failed traffic
 new_case hysteria-success
 setup_hysteria v2.0.0
 update_hysteria >output 2>&1
+grep -Fxq 'Hysteria 2 version: v2.14.0' output
 grep -Fq 'image: tobyxdd/hysteria:latest' hysteria/docker-compose.yml
 grep -Fq 'image: certbot/certbot:v5.10.0' hysteria/docker-compose.yml
 [[ "$(cat image running)" == $'sha256:new\ntrue' ]]
 assert_no_stage '.update.*'
+
+new_case hysteria-current
+setup_hysteria latest
+echo sha256:new >image
+update_hysteria >output 2>&1
+grep -Fq 'already running the requested image and configuration' output
+grep -Fxq 'Hysteria 2 version: v2.14.0' output
+[[ "$(cat events)" == 'pull tobyxdd/hysteria:latest' ]]
+
+: >fail-version-query
+update_hysteria >output 2>&1
+grep -Fq 'Could not read the running Hysteria 2 version.' output
 
 echo 'Deployment lifecycle regression tests passed.'
