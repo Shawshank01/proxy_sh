@@ -71,7 +71,7 @@ The installer verifies the release signature and checksum before requesting `sud
 
 - **iOS / macOS** (US$ 2.99): [Shadowrocket](https://apps.apple.com/us/app/shadowrocket/id932747118)
 - **Android**: [v2rayNG](https://github.com/2dust/v2rayNG)
-- **Windows**: [Furious](https://github.com/LorenEteval/Furious)
+- **Windows**: [v2rayN](https://github.com/2dust/v2rayn)
 
 Import the saved link in a client that supports its protocol.
 
