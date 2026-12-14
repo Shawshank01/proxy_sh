@@ -253,4 +253,74 @@ grep -Fxq 'Hysteria 2 version: v2.14.0' output
 update_hysteria >output 2>&1
 grep -Fq 'Could not read the running Hysteria 2 version.' output
 
+new_case shadowsocks
+(
+	umask 022
+	input=$'1\n12345\nn\nuser1\nexample.org\ntest'
+	install_shadowsocks <<<"$input"$'\nn' >output
+	[[ ! -e shadowsocks ]]
+	assert_no_stage '.shadowsocks.*'
+	echo existing >image
+	if install_shadowsocks <<<"$input"$'\ny' >output 2>&1; then fail 'Ignored existing ssserver'; fi
+	grep -q 'ssserver container already exists' output
+	: >image
+	docker() { :; }
+	install_shadowsocks <<<"$input"$'\ny' >output
+	for file in shadowsocks/{server.json,docker-compose.yml,ss_links.txt}; do
+		[[ $(stat -c %a "$file") == 600 ]]
+	done
+	cp shadowsocks/server.json original
+	if install_shadowsocks <<<"$input"$'\ny' >output 2>&1; then fail 'Reinstalled Shadowsocks'; fi
+	cmp original shadowsocks/server.json
+)
+
+new_case xray-empty-key
+(
+	mkdir xray
+	: >xray/user_limits.db
+	echo '{"inbounds":[{"protocol":"vless","streamSettings":{"realitySettings":{"serverNames":["example.org"],"privateKey":""},"xhttpSettings":{"path":"/abc"}}}]}' >xray/server.jsonc
+	generate_uuid() { echo fixture; }
+	read_xray_quota_timezone() { echo UTC; }
+	apply_xray_quota_client_update() { echo "$1" >xray/user_limits.db; }
+	add_xray_user <<<$'n\nexample.org\ntest' >output
+	grep -q 'could not generate a link' output
+	grep -q '|fixture|' xray/user_limits.db
+)
+
+new_case hysteria-invalid-limit
+(
+	docker() { :; }
+	wait_for_hysteria() { :; }
+	install_hysteria <<<$'1\nexample.org\n443\nn\n0\n100\n100\nn\n1\ny\nbad\n0\ny' >output 2>errors
+	grep -q 'Enter a whole number' errors
+	[[ $(wc -l <hysteria/config/auth-users) -eq 1 ]]
+	[[ $(grep -vc '^#' hysteria/config/user_limits.db) -eq 1 ]]
+	grep -q '^user1|user1|0|' hysteria/config/user_limits.db
+)
+
+new_case hysteria-file-checkpoint
+(
+	setup_hysteria latest
+	scheduled_hysteria_container() { echo hysteria; }
+	docker() { [[ $1 == inspect ]] && echo true; }
+	mkdir -p work/next
+	echo changed >work/next/hysteria.yaml
+	cp hysteria/config/hysteria.yaml original
+	touch fail-checkpoint
+	for state in missing empty populated; do
+		case $state in
+		empty) : >hysteria/config/user_limits.db ;;
+		populated) printf '# quota-sample|hysteria-total|1\nuser1|user1|0|1|1|2|0|0|active\n' >hysteria/config/user_limits.db ;;
+		esac
+		: >events
+		if with_hysteria_quota_lock apply_hysteria_file_update hysteria/config work bandwidth hysteria.yaml >output 2>&1; then
+			fail "Restart allowed after failed checkpoint ($state)"
+		fi
+		[[ $(cat events) == checkpoint ]]
+		grep -q 'update cancelled' output
+		if [[ $state == populated ]]; then grep -q 'Could not sample traffic' output; fi
+		cmp original hysteria/config/hysteria.yaml
+	done
+)
+
 echo 'Deployment lifecycle regression tests passed.'

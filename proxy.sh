@@ -160,20 +160,6 @@ generate_uuid() {
 	fi
 }
 
-ensure_service_dir() {
-	local dir=$1
-	if [[ ! -d "$dir" ]]; then
-		if [[ "$PWD" == "/opt/proxy-sh" ]]; then
-			$SUDO mkdir -m 0700 -- "$dir" || return 1
-		else
-			mkdir -p "$dir" 2>/dev/null || $SUDO mkdir -p "$dir" || return 1
-		fi
-	fi
-	if [[ "$EUID" -ne 0 ]] && [[ -n "$SUDO" ]] && [[ -d "$dir" ]]; then
-		$SUDO chown -R "$(id -u):$(id -g)" "$dir" 2>/dev/null || return 1
-	fi
-}
-
 make_temp_file() {
 	local result_var=$1
 	local template=${2:-}
@@ -2281,8 +2267,16 @@ install_shadowsocks() (
 
 	echo -e "${YELLOW}Starting Shadowsocks (ss-2022) installation...${NC}"
 
-	ensure_service_dir "shadowsocks" || return 1
-	cd shadowsocks || return 1
+	local deployment_directory staging container_id
+	if [[ -e shadowsocks || -L shadowsocks ]]; then
+		echo "The shadowsocks path already exists. Move it aside before starting a fresh installation." >&2
+		return 1
+	fi
+	container_id=$($SUDO docker ps -a -q -f 'name=^/ssserver$') || return 1
+	if [[ -n "$container_id" ]]; then
+		echo "An ssserver container already exists. Locate its deployment before installing again." >&2
+		return 1
+	fi
 
 	echo "Pulling $SS_DOCKER_IMAGE image..."
 	$SUDO docker pull "$SS_DOCKER_IMAGE" || return 1
@@ -2332,6 +2326,14 @@ install_shadowsocks() (
 		USER_LABELS+=("$user_label")
 		ss_users_args+=("$user_label" "$user_psk")
 	done
+
+	umask 077
+	deployment_directory=$(pwd -P) || return 1
+	staging=$(mktemp -d "$deployment_directory/.shadowsocks.XXXXXX") || return 1
+	trap 'if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	cd -- "$staging" || return 1
 
 	cat >docker-compose.yml <<EOL || return 1
 services:
@@ -2388,6 +2390,14 @@ EOL
 
 	read -p "Is the configuration correct? Do you want to start the container? [Y/n]: " start_confirm || return 1
 	if [[ -z "$start_confirm" || "$start_confirm" == "y" || "$start_confirm" == "Y" ]]; then
+		cd -- "$deployment_directory" || return 1
+		mv -nT -- "$staging" shadowsocks || return 1
+		if [[ -d "$staging" ]]; then
+			echo "A Shadowsocks deployment was created in another session." >&2
+			return 1
+		fi
+		staging=""
+		cd shadowsocks || return 1
 		if $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d; then
 			echo -e "${GREEN}Shadowsocks container has been started!${NC}"
 			echo "Remember to open port ${ss_port} (TCP & UDP) in your server's firewall."
@@ -2408,7 +2418,6 @@ EOL
 				LINKS+="$link\n"
 			done
 
-			umask 077
 			echo -e "\nSaving links to ss_links.txt..."
 			printf "%b" "$LINKS" >ss_links.txt || return 1
 			echo "Links saved successfully!"
@@ -2602,7 +2611,7 @@ update_hysteria_geodata() (
 )
 
 apply_hysteria_file_update() (
-	local directory=$1 work=$2 subject=$3 file container running quota_data_dir=hysteria/config
+	local directory=$1 work=$2 subject=$3 file container running
 	shift 3
 	local -a files=("$@")
 	local changed=0 replacing=0 restart_attempted=0 committed=0
@@ -2617,7 +2626,7 @@ apply_hysteria_file_update() (
 
 	container=$(scheduled_hysteria_container) || return 1
 	running=$($SUDO docker inspect --type container -f '{{.State.Running}}' "$container") || return 1
-	if [[ "$running" == true ]] && ! refresh_xray_quota_accounting status; then
+	if [[ "$running" == true ]] && ! checkpoint_hysteria_traffic strict; then
 		echo "Could not save Hysteria 2 quota usage before restarting. Hysteria 2 $subject update cancelled." >&2
 		return 1
 	fi
@@ -2986,7 +2995,7 @@ EOF
 			while true; do
 				read -r -p "Monthly limit for user$user_number in GB [0 = unlimited]: " limit || return 1
 				if limit=$(parse_decimal_range "${limit:-0}" 0 "$MAX_USER_LIMIT_GB"); then break; fi
-				echo "Enter a whole number from 0 to $MAX_USER_LIMIT_GB."
+				echo "Enter a whole number from 0 to $MAX_USER_LIMIT_GB." >&2
 			done
 		fi
 		if ((limit > 0)); then has_quota_limits=1; fi
@@ -3793,6 +3802,10 @@ refresh_xray_quota_accounting() {
 	local kind first second closed_start closed_end closed_usage pending_resume
 	local -A closed_cycles=() totals=()
 	db_records=$(get_quota_db_records) || return 1
+	if [[ -z "$db_records" && "$mode" == strict && "${quota_data_dir:-xray}" == hysteria/config ]]; then
+		checkpoint_hysteria_traffic_only strict
+		return
+	fi
 	[[ -n "$db_records" ]] || return 0
 	metadata=$(get_quota_accounting_metadata) || return 1
 	while IFS='|' read -r kind first second closed_start closed_end closed_usage pending_resume; do
@@ -4025,6 +4038,11 @@ checkpoint_hysteria_traffic() {
 		with_proxy_quota_lock checkpoint_xray_quota_usage
 		return
 	fi
+	checkpoint_hysteria_traffic_only "$mode"
+}
+
+checkpoint_hysteria_traffic_only() {
+	local mode=$1
 	local address secret
 	read -r address secret < <(read_hysteria_traffic_endpoint) || return 0
 	if ! sample_hysteria_traffic "$address" "$secret"; then
@@ -5755,7 +5773,7 @@ add_xray_user() {
 		return 1
 	fi
 
-	local server_addr remarks sni_domain xhttp_path private_key public_key
+	local server_addr remarks sni_domain xhttp_path private_key public_key=""
 	read -p "Enter server IP/domain for new user's links (leave empty to skip link output): " server_addr || return 1
 
 	if [[ -n "$server_addr" ]]; then
