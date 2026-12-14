@@ -98,6 +98,13 @@ new_case() {
 	cd "$fixture/$1"
 }
 
+(
+	cd "$fixture"
+	docker() { fail 'Unexpected TLS probe'; }
+	if prompt_reality_target <<<$'baidu.com.\nn' >warning; then fail 'Accepted declined target'; fi
+	grep -q 'appears to be a Chinese' warning
+)
+
 prompt_reality_target() {
 	REALITY_TARGET=example.org:443
 	REALITY_SERVER_NAMES=(example.org)
@@ -159,6 +166,36 @@ cmp before.jsonc xray/server.jsonc
 assert_no_stage '.xray.*'
 
 checkpoint_xray_quota_usage() { :; }
+(
+	cp xray/server.jsonc original
+	cp xray/vless_links.txt links
+	docker() { [[ $1 == inspect ]] && echo sha256:pinned; }
+	prompt_reality_target() {
+		[[ $1 == sha256:pinned ]] || return 1
+		REALITY_TARGET=changed.org:443
+		REALITY_SERVER_NAMES=(changed.org)
+	}
+	validate_xray_config() {
+		[[ $1 == sha256:pinned ]] && grep -q changed.org "$2" && [[ -e valid ]]
+	}
+	reload_xray_container() { echo reload >>restarts; }
+	wait_for_xray_image() {
+		[[ "$1" == sha256:pinned ]] && { [[ -e ready ]] || cmp -s original "$2"; }
+	}
+	if change_xray_reality_target >output 2>&1; then fail 'Applied invalid Reality target'; fi
+	[[ ! -e restarts ]]
+	cmp original xray/server.jsonc
+	touch valid
+	if change_xray_reality_target >output 2>&1; then fail 'Ignored failed readiness'; fi
+	[[ $(wc -l <restarts) -eq 2 ]]
+	cmp original xray/server.jsonc
+	cmp links xray/vless_links.txt
+	touch ready
+	change_xray_reality_target >output 2>&1
+	grep -q changed.org xray/vless_links.txt
+	cp original xray/server.jsonc
+	cp links xray/vless_links.txt
+)
 cp -p xray/docker-compose.yml before.yml
 echo sha256:old >image
 : >fail-start
@@ -282,7 +319,8 @@ new_case xray-empty-key
 	generate_uuid() { echo fixture; }
 	read_xray_quota_timezone() { echo UTC; }
 	apply_xray_quota_client_update() { echo "$1" >xray/user_limits.db; }
-	add_xray_user <<<$'n\nexample.org\ntest' >output
+	add_xray_user <<<$'n\nbad/path\nexample.org\ntest' >output 2>errors
+	grep -q 'Server address' errors
 	grep -q 'could not generate a link' output
 	grep -q '|fixture|' xray/user_limits.db
 )
@@ -321,6 +359,72 @@ new_case hysteria-file-checkpoint
 		if [[ $state == populated ]]; then grep -q 'Could not sample traffic' output; fi
 		cmp original hysteria/config/hysteria.yaml
 	done
+)
+
+(
+	cd "$fixture/shadowsocks"
+	docker() { :; }
+	reload_shadowsocks_container() { echo reload >>restarts; }
+	add_shadowsocks_user <<<$'invalid/path\nexample.org\nremarks' >output 2>errors
+	grep -q 'Server address' errors
+	grep -q 'ss://.*@example.org:' output
+	[[ $(cat restarts) == reload ]]
+	for tag in '"latest"' "v'1" 'v\1'; do
+		if change_container_version <<<"3"$'\n'"$tag" >output 2>&1; then fail 'Accepted quoted version'; fi
+	done
+	change_container_version <<<$'3\n  latest  ' >output
+	grep -Fq "$SS_DOCKER_IMAGE" shadowsocks/docker-compose.yml
+	run_main_menu <<<9 >output
+	grep -q '0) Back' output
+	run_main_menu <<<$'9\n0' >output
+	if grep -q 'Invalid choice' output; then fail 'Delete menu rejected Back'; fi
+)
+
+(
+	cd "$fixture/hysteria-invalid-limit"
+	quota_data_dir=hysteria/config
+	auth=hysteria/config/auth-users
+	awk -F'|' 'NF != 2 {exit 1}' "$auth"
+	sed -i 's/$/|123/' "$auth"
+	change_xray_user_limit <<<$'1\n25' >output 2>&1
+	awk -F'|' 'NF != 2 {exit 1}' "$auth"
+	grep -q '^user1|user1|25|' hysteria/config/user_limits.db
+	change_xray_user_billing_cycle <<<$'y\n2\n15\n25:61\n15:30\nn' >output 2>errors
+	grep -q '24-hour' errors
+	anchor=$(get_quota_db_records | cut -d'|' -f4)
+	[[ $(date -u -d "@$anchor" '+%d %H:%M') == '15 15:30' ]]
+)
+
+new_case restore-hysteria
+(
+	mkdir hysteria
+	docker() {
+		case $1 in
+		ps) if [[ $state != absent ]]; then echo existing; fi ;;
+		inspect) echo "$state" ;;
+		compose) echo "$*" >>"$fixture/actions" ;;
+		esac
+	}
+	wait_for_hysteria() { echo ready >>"$fixture/actions"; }
+	show_hysteria_links() { :; }
+	for state in true false absent; do restore_hysteria >output; done
+	[[ $(cat "$fixture/actions") == $'compose start\nready\ncompose up -d\nready' ]]
+)
+
+new_case acme-cleanup
+(
+	mkdir -p hysteria/{acme,acme-ip}/nested
+	SUDO=fixture_sudo
+	fixture_sudo() {
+		if [[ $1 == rm ]]; then
+			echo "${*: -1}" >>"$fixture/removed"
+			"$@"
+		fi
+		return 0
+	}
+	delete_container 'Hysteria 2' hysteria >output
+	[[ $(cat "$fixture/removed") == $'hysteria/acme\nhysteria/acme-ip' ]]
+	[[ ! -e hysteria ]]
 )
 
 echo 'Deployment lifecycle regression tests passed.'

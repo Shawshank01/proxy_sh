@@ -45,7 +45,7 @@ The installer verifies the release signature and checksum before requesting `sud
   3. **Shadowsocks (ss-2022)**. Sets up a multi-user Shadowsocks 2022 server on the selected port and saves `ss://` links to `shadowsocks/ss_links.txt`.
 - **3) Update / Change version of existing container**. Update Xray, Hysteria 2, or Shadowsocks to the latest Docker image or select a version tag. Updating to latest releases any version lock. Xray validates the existing server configuration with the target image. Hysteria 2 saves current traffic usage before switching a running server to a different image. If startup or readiness fails for either proxy, the script restores the previous Compose file and exact container image. **Update Hysteria 2 geodata** refreshes the managed XTLS lists, saves current quota usage before restarting a running container, and restores the previous lists if startup fails.
   - **Change Hysteria 2 bandwidth limits** edits the server’s per-client Brutal limits in Mbps. Press Enter to keep the current value for either direction. Server upload caps client download, and server download caps client upload. The script saves quota usage before restarting a running container and restores the previous config if startup fails.
-- **4) Change Xray Reality target domain**. Re-runs the Reality target checks, updates the Tunnel destination while preserving users and keys, restarts the container, and updates saved VLESS links with the new SNI. Failed restarts automatically roll back the previous configuration.
+- **4) Change Xray Reality target domain**. Re-runs the Reality target checks, updates the Tunnel destination while preserving users and keys, restarts the container, and updates saved VLESS links with the new SNI. The deployed Xray image probes the target and validates the new configuration. Failed restarts or readiness checks trigger rollback.
 - **5) Restore deployment from existing config**. Recreates and starts containers from existing config directories.
 - **6) Show proxy links**. Select Xray, Hysteria 2, or Shadowsocks to display its saved client links.
 - **7) Show proxy usage / Manage quotas**
@@ -53,9 +53,10 @@ The installer verifies the release signature and checksum before requesting `sud
   - Check/apply quota suspension and automatic re-enable on next user cycle
   - Reset one user's current-cycle usage
   - Change one user's monthly limit
-  - Change one user's billing cycle dates
+  - Change billing cycles for one or all users. Hysteria 2 accepts a reset day and local time in HH:MM format.
   - Configure automatic quota checks via the systemd daemon or cron (1/2/5-minute intervals)
-  - Show automatic quota check configuration status (method and interval/schedule)
+  - A shared scheduler requires both proxy directories to have the same owner and checks access to each configured proxy.
+  - Use `proxy.sh --quota-check-status` to see the schedule. If access is limited, use `sudo proxy.sh --quota-check-status` for a complete report.
   - Change quota billing timezone
 - **8) Manage users (Add/Remove for Xray / Shadowsocks / Hysteria 2)**
   - Add Xray users without recreating existing users
@@ -64,7 +65,7 @@ The installer verifies the release signature and checksum before requesting `sud
   - Remove a selected Shadowsocks user without affecting others
   - Add a Hysteria 2 user with a generated password, saved client link, and optional monthly limit
   - Remove a Hysteria 2 user and revoke their credentials. If they are connected, the script restarts Hysteria 2 to end their session, briefly disconnecting other users.
-- **9) Delete container and config**. Stops the selected Docker container and deletes the corresponding config directory and link files.
+- **9) Delete container and config**. Stops the selected Docker container and deletes the corresponding config directory and link files. Automatic quota checks are removed only when they belong to this deployment and no local quota database remains.
 - **10) Exit**
 
 ## Recommended Clients

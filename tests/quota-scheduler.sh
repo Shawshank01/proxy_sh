@@ -31,6 +31,33 @@ if trusted_root_quota_directory "$fixture"; then fail 'Trusted a temporary direc
 ln -s "$repo/proxy.sh" "$fixture/symlink"
 if root_owned_quota_path "$fixture/symlink"; then fail 'Trusted a symlink'; fi
 
+(
+	mkdir -p "$fixture/both/xray" "$fixture/both/hysteria/config"
+	cd "$fixture/both"
+	touch xray/{server.jsonc,user_limits.db,user_limits.conf} hysteria/config/{hysteria.yaml,user_limits.db,user_limits.conf}
+	docker() { :; }
+	trusted_root_quota_deployment() { :; }
+	trusted_root_hysteria_quota_deployment() { :; }
+	scheduled_xray_container() { echo xray >>probes; }
+	scheduled_hysteria_container() { echo hysteria >>probes; return 1; }
+	if prepare_scheduled_quota_check "$PWD" 2>errors; then fail 'Skipped failing Hysteria probe'; fi
+	[[ $(cat probes) == $'xray\nhysteria' ]]
+	grep -q 'Hysteria 2' errors
+	scheduled_hysteria_container() { :; }
+	prepare_scheduled_quota_check "$PWD"
+	[[ $(quota_scheduler_account "$PWD") == "$(id -un)" ]]
+	if [[ $EUID == 0 ]]; then
+		trusted_root_hysteria_quota_deployment() { return 1; }
+		if quota_scheduler_account "$PWD" 2>errors; then fail 'Ignored untrusted Hysteria settings'; fi
+		quota_data_dir=hysteria/config
+		if check_and_apply_xray_quotas 2>errors; then fail 'Accepted unsafe Hysteria settings'; fi
+		grep -q 'Hysteria 2' errors
+	fi
+	stat() { if [[ ${*: -1} == */xray ]]; then echo 1001; else echo 1002; fi; }
+	if quota_scheduler_account "$PWD" 2>errors; then fail 'Accepted mixed owners'; fi
+	grep -q 'different owners' errors
+)
+
 # Redirect privileged operations to fixture files and simulated services.
 trusted_root_quota_directory() { [[ -d "$1" ]]; }
 root_owned_quota_path() { [[ -e "$1" && ! -L "$1" ]]; }
@@ -121,6 +148,11 @@ if configure_xray_quota_auto_check <<<$'1\n2' >/dev/null 2>&1; then fail 'Expect
 [[ ! -e "$fixture/services/proxy-quota-check.service.enabled" ]]
 
 configure_xray_quota_auto_check <<<$'1\n2'
+(
+	cd "$fixture"
+	disable_deleted_deployment_scheduler
+	[[ -e "$PROXY_QUOTA_SERVICE_FILE" ]]
+)
 grep -Fxq "WorkingDirectory=${deployment//%/%%}/." "$PROXY_QUOTA_SERVICE_FILE"
 grep -Fxq "ExecStart=/bin/bash $XRAY_QUOTA_RUNNER --quota-scheduled-daemon 120" "$PROXY_QUOTA_SERVICE_FILE"
 show_xray_quota_auto_check_status >"$fixture/status"
@@ -154,6 +186,13 @@ grep -q '^\*/2 \* \* \* \* .*--quota-scheduled-cron' "$XRAY_QUOTA_CRON_FILE"
 if grep -Fq "$deployment" "$XRAY_QUOTA_CRON_FILE"; then fail 'Embedded the deployment path in the cron command'; fi
 [[ ! -e "$PROXY_QUOTA_SERVICE_FILE" && ! -f "$fixture/services/proxy-quota-check.service.active" ]]
 
+(
+	mkdir "$fixture/other"
+	cd "$fixture/other"
+	disable_deleted_deployment_scheduler
+	[[ -e "$XRAY_QUOTA_CRON_STATE" && -e "$XRAY_QUOTA_CRON_FILE" ]]
+)
+
 # A verified-update runner refresh on a cron-only deployment keeps its job.
 printf 'new runner from a verified update\n' >"$fixture/verified"
 cp "$XRAY_QUOTA_CRON_FILE" "$fixture/active-cron"
@@ -169,7 +208,16 @@ read_quota_cron_state
 [[ "$cron_scope" == personal && "$cron_deployment" == "$deployment" ]]
 grep -q '^\*/5 \* \* \* \* PATH=.*--quota-scheduled-cron' "$personal"
 grep -Fxq '15 * * * * housekeeping --quota-check' "$personal"
-apply_quota_scheduler disabled
+(
+	read_visible_quota_crontab() { return 1; }
+	show_xray_quota_auto_check_status >"$fixture/status"
+	grep -q 'Status is incomplete' "$fixture/status"
+	if grep -q 'no enabled' "$fixture/status"; then fail 'Misreported hidden cron'; fi
+)
+disable_deleted_deployment_scheduler
+[[ -e "$XRAY_QUOTA_CRON_STATE" ]]
+rm xray/user_limits.db
+disable_deleted_deployment_scheduler
 [[ ! -e "$XRAY_QUOTA_CRON_STATE" && ! -d "$XRAY_QUOTA_SCHEDULER_LOCK" ]]
 grep -Fxq '15 * * * * housekeeping --quota-check' "$personal"
 (
@@ -178,6 +226,20 @@ grep -Fxq '15 * * * * housekeeping --quota-check' "$personal"
 	show_xray_quota_auto_check_status >"$fixture/status"
 	grep -Fq 'Hysteria 2 quotas configured in this deployment' "$fixture/status"
 	grep -Fq 'Automatic checks: no enabled systemd or cron job found.' "$fixture/status"
+)
+
+rm hysteria/config/user_limits.db
+apply_quota_scheduler systemd 60 "$deployment"
+disable_deleted_deployment_scheduler
+[[ ! -e "$PROXY_QUOTA_SERVICE_FILE" ]]
+(
+	apply_quota_scheduler() { fail 'Unexpected scheduler disable'; }
+	cd "$fixture/other"
+	delete_xray
+	delete_hysteria
+	mkdir hysteria
+	delete_container() { rmdir "$2"; }
+	delete_hysteria
 )
 
 echo 'Quota scheduler regression tests passed.'

@@ -1074,9 +1074,11 @@ change_container_version() {
 
 	echo ""
 	echo "Enter the specific version tag you want to downgrade/upgrade to:"
-	read -p "Target version tag: " target_version || return 1
+	local target_version
+	read -r -p "Target version tag: " target_version || return 1
 
-	target_version=$(echo "$target_version" | xargs)
+	target_version=${target_version#"${target_version%%[![:space:]]*}"}
+	target_version=${target_version%"${target_version##*[![:space:]]}"}
 	if [[ -z "$target_version" ]]; then
 		echo -e "${RED}Version tag cannot be empty.${NC}"
 		return 1
@@ -1095,10 +1097,7 @@ change_container_version() {
 		return
 	fi
 
-	local new_image="$base_image"
-	if [[ "$target_version" != "latest" ]]; then
-		new_image="${base_image}:${target_version}"
-	fi
+	local new_image="${base_image}:${target_version}"
 
 	echo -e "Changing image to: ${YELLOW}${new_image}${NC}..."
 
@@ -1187,9 +1186,19 @@ restore_shadowsocks() {
 }
 
 restore_hysteria() {
-	checkpoint_hysteria_traffic
-	(cd hysteria && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d) &&
-		wait_for_hysteria && show_hysteria_links
+	local existing running
+	existing=$($SUDO docker ps -aq -f 'name=^/hysteria$') || return 1
+	if [[ -n "$existing" ]]; then
+		running=$($SUDO docker inspect --type container -f '{{.State.Running}}' "$existing") || return 1
+		if [[ "$running" == true ]]; then
+			echo "Hysteria 2 is already running."
+			return 0
+		fi
+		(cd hysteria && $SUDO "${DOCKER_COMPOSE_CMD[@]}" start) || return 1
+	else
+		(cd hysteria && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d) || return 1
+	fi
+	wait_for_hysteria && show_hysteria_links
 }
 
 restore_deployment() {
@@ -1287,6 +1296,10 @@ delete_container() {
 
 	echo -e "${YELLOW}Deleting ${service_name} container and config...${NC}"
 
+	if [[ -L "$dir" ]]; then
+		echo "Refusing to delete a deployment through a symbolic link: $dir" >&2
+		return 1
+	fi
 	if [[ ! -d "$dir" ]]; then
 		echo -e "${RED}Directory '${dir}' not found. Nothing to delete.${NC}"
 		return
@@ -1312,8 +1325,13 @@ delete_container() {
 		return 1
 	fi
 
-	if [[ "$dir" == hysteria && -d "$dir/acme-ip" ]]; then
-		$SUDO rm -rf -- "$dir/acme-ip" || return 1
+	if [[ "$dir" == hysteria ]]; then
+		local storage
+		for storage in acme acme-ip; do
+			if [[ -d "$dir/$storage" ]]; then
+				$SUDO rm -rf -- "$dir/$storage" || return 1
+			fi
+		done
 	fi
 
 	if ! rm -rf -- "$dir"; then
@@ -1323,16 +1341,24 @@ delete_container() {
 	echo -e "${GREEN}${service_name} container and config deleted successfully!${NC}"
 }
 
+disable_deleted_deployment_scheduler() {
+	[[ ! -f xray/user_limits.db && ! -f hysteria/config/user_limits.db ]] || return 0
+	[[ -f "$XRAY_QUOTA_CRON_STATE" || -f "$PROXY_QUOTA_SERVICE_FILE" ]] || return 0
+	local deployment
+	deployment=$(pwd -P) || return 1
+	apply_quota_scheduler disabled "" "$deployment"
+}
+
 delete_xray() {
-	if [[ -d "xray" ]]; then
-		with_xray_quota_lock delete_container "Xray" "xray" || return 1
-	fi
-	[[ -f hysteria/config/user_limits.db ]] || apply_quota_scheduler disabled
+	[[ -d xray ]] || return 0
+	with_xray_quota_lock delete_container "Xray" "xray" || return 1
+	disable_deleted_deployment_scheduler
 }
 
 delete_hysteria() {
+	[[ -d hysteria ]] || return 0
 	delete_container "Hysteria 2" "hysteria" || return 1
-	[[ -f xray/user_limits.db ]] || apply_quota_scheduler disabled
+	disable_deleted_deployment_scheduler
 }
 
 delete_shadowsocks() {
@@ -1446,7 +1472,7 @@ prompt_reality_target() {
 		fi
 
 		DOMAIN_WARNING=""
-		if is_chinese_domain "$PING_HOST"; then
+		if is_chinese_domain "${PING_HOST%.}"; then
 			DOMAIN_WARNING="${RED}⚠ WARNING: '$PING_HOST' appears to be a Chinese website/domain. Reality target must be a foreign website outside China!${NC}"
 		fi
 
@@ -2178,13 +2204,16 @@ change_xray_reality_target() {
 	fi
 
 	local REALITY_TARGET REALITY_SERVER_NAMES=()
-	prompt_reality_target || return 1
-	with_xray_quota_lock apply_xray_reality_target "$tunnel_port" "$REALITY_TARGET" "${REALITY_SERVER_NAMES[@]}"
+	local image_id
+	image_id=$($SUDO docker inspect --type container -f '{{.Image}}' xray_server) || return 1
+	[[ -n "$image_id" ]] || return 1
+	prompt_reality_target "$image_id" || return 1
+	with_xray_quota_lock apply_xray_reality_target "$image_id" "$tunnel_port" "$REALITY_TARGET" "${REALITY_SERVER_NAMES[@]}"
 }
 
 apply_xray_reality_target() {
-	local tunnel_port=$1 reality_target=$2
-	shift 2
+	local image_id=$1 tunnel_port=$2 reality_target=$3
+	shift 3
 	local server_names=("$@")
 	local config_file="xray/server.jsonc" links_file="xray/vless_links.txt"
 	local fallback_address="${reality_target%:*}" fallback_port="${reality_target##*:}"
@@ -2222,6 +2251,11 @@ apply_xray_reality_target() {
 		return 1
 	fi
 
+	if ! validate_xray_config "$image_id" "$tmp_config"; then
+		rm -f -- "$tmp_config" "$config_backup"
+		return 1
+	fi
+
 	local tmp_links="" sni_url
 	if [[ -f "$links_file" ]]; then
 		sni_url=$(url_encode_component "${server_names[0]}") || return 1
@@ -2241,9 +2275,11 @@ apply_xray_reality_target() {
 
 	checkpoint_xray_quota_usage
 	echo "Restarting Xray with the new Reality target..."
-	if ! reload_xray_container || { [[ -n "$tmp_links" ]] && ! mv "$tmp_links" "$links_file"; }; then
+	if ! reload_xray_container || ! wait_for_xray_image "$image_id" "$config_file" ||
+		{ [[ -n "$tmp_links" ]] && ! mv "$tmp_links" "$links_file"; }; then
 		rm -f "$tmp_links"
-		if cp -p "$config_backup" "$config_file" && reload_xray_container; then
+		if cp -p "$config_backup" "$config_file" && reload_xray_container &&
+			wait_for_xray_image "$image_id" "$config_file"; then
 			echo -e "${RED}Reality target change failed. The previous configuration was restored.${NC}"
 		else
 			echo -e "${RED}Could not restore the previous running Xray configuration.${NC}" >&2
@@ -2707,6 +2743,20 @@ AUTH
 	chmod 0700 "$directory/quota-auth.sh"
 }
 
+# Older deployments stored a redundant third field. Credentials and limits
+# are read independently, so this migration is safe before any limit change.
+normalize_hysteria_credentials() {
+	local auth=$1 credentials
+	[[ -f "$auth" ]] || return 1
+	if ! grep -q '^[^|]*|[^|]*|' "$auth"; then return 0; fi
+	credentials=$(mktemp -- "$auth.XXXXXX") || return 1
+	if ! cut -d '|' -f 1,2 "$auth" >"$credentials" || ! apply_preserved_file_metadata "$auth" "$credentials" ||
+		! mv -f -- "$credentials" "$auth"; then
+		rm -f -- "$credentials"
+		return 1
+	fi
+}
+
 initialize_hysteria_quota_files() {
 	local directory=$1 timezone=$2 anchor=$3
 	local now bounds username password limit rows=""
@@ -2719,6 +2769,7 @@ initialize_hysteria_quota_files() {
 	[[ -n "$rows" ]] || return 1
 	printf 'TIMEZONE=%s\n' "$timezone" >"$directory/user_limits.conf" &&
 		write_quota_db_file "$directory/user_limits.db" "$rows" "# quota-sample|hysteria-total|$now" "" &&
+		normalize_hysteria_credentials "$directory/auth-users" &&
 		write_hysteria_quota_auth "$directory"
 }
 
@@ -2739,13 +2790,19 @@ prompt_hysteria_billing_anchor() {
 		if day=$(parse_decimal_range "${day:-1}" 1 31); then break; fi
 		echo "Enter a day between 1 and 31." >&2
 	done
+	reset_time=$(prompt_quota_reset_time "$timezone") || return 1
+	quota_wall_time_epoch "2000-01-$(printf '%02d' "$day") $reset_time:00" "$timezone"
+}
+
+prompt_quota_reset_time() {
+	local timezone=$1 reset_time
 	while true; do
 		read -r -p "Reset time in $timezone [HH:MM, default 00:00]: " reset_time || return 1
 		reset_time=${reset_time:-00:00}
 		if [[ "$reset_time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then break; fi
 		echo "Enter a 24-hour time such as 09:30." >&2
 	done
-	quota_wall_time_epoch "2000-01-$(printf '%02d' "$day") $reset_time:00" "$timezone"
+	printf '%s\n' "$reset_time"
 }
 
 wait_for_hysteria() {
@@ -4153,10 +4210,13 @@ checkpoint_xray_quota_usage() {
 check_and_apply_xray_quotas() {
 	if [[ "${XRAY_QUOTA_SCHEDULED:-0}" -eq 1 ]]; then
 		if [[ "${quota_data_dir:-xray}" == hysteria/config ]]; then
-			if [[ "$EUID" -eq 0 ]]; then trusted_root_hysteria_quota_deployment "$PWD" || return 1; fi
+			if [[ "$EUID" -eq 0 ]] && ! trusted_root_hysteria_quota_deployment "$PWD"; then
+				echo 'Root Hysteria 2 quota checks stopped because deployment ownership or permissions changed.' >&2
+				return 1
+			fi
 			scheduled_hysteria_container >/dev/null || return 1
 		elif [[ "$EUID" -eq 0 ]] && ! trusted_root_quota_deployment "$PWD"; then
-			echo 'Root quota checks stopped because deployment ownership or permissions changed.' >&2
+			echo 'Root Xray quota checks stopped because deployment ownership or permissions changed.' >&2
 			return 1
 		fi
 		[[ "${quota_data_dir:-xray}" == hysteria/config ]] || scheduled_xray_container >/dev/null || return 1
@@ -4281,14 +4341,12 @@ show_xray_quota_status() {
 		parse_quota_db_line "$raw_line" || continue
 
 		local usage_display
-		if [[ -n "$traffic_file" ]] && ((cycle_usage > 0 && cycle_usage < 1073741824)); then
-			usage_display=$(awk -v b="$cycle_usage" 'BEGIN {
-				if (b < 1048576) printf "%d bytes", b
-				else printf "%.2f MiB", b / 1048576
-			}')
-		else
-			usage_display=$(awk -v b="$cycle_usage" 'BEGIN { printf "%.2fGB", b/1073741824 }')
-		fi
+		usage_display=$(awk -v b="$cycle_usage" 'BEGIN {
+			if (b == 1) print "1 byte"
+			else if (b > 0 && b < 1048576) printf "%d bytes", b
+			else if (b >= 1048576 && b < 1073741824) printf "%.2f MiB", b / 1048576
+			else printf "%.2fGB", b / 1073741824
+		}')
 		local cycle_start_h cycle_end_h
 		cycle_start_h=$(TZ="$timezone" date -d "@${cycle_start}" "+%Y-%m-%d %H:%M:%S")
 		cycle_end_h=$(TZ="$timezone" date -d "@${cycle_end}" "+%Y-%m-%d %H:%M:%S")
@@ -4353,7 +4411,7 @@ select_quota_user() {
 	fi
 
 	echo "0) Cancel & Go Back" >&2
-	read -p "Select user [0-${#lines[@]}]: " select_idx </dev/tty || return 1
+	read -r -p "Select user [0-${#lines[@]}]: " select_idx || return 1
 	if [[ "$select_idx" = "0" ]]; then
 		return 1
 	fi
@@ -4489,6 +4547,9 @@ _change_xray_user_limit() {
 		db_lines+="${email}|${uuid}|${limit_gb}|${anchor_epoch}|${cycle_start}|${cycle_end}|${cycle_usage}|${last_total}|${status}"
 	done <<<"$db_records"
 
+	if [[ "${quota_data_dir:-xray}" == hysteria/config ]]; then
+		normalize_hysteria_credentials hysteria/config/auth-users || return 1
+	fi
 	finalize_quota_db_update "$db_lines" "$config_changed" || return 1
 	echo -e "${GREEN}Updated monthly limit to ${new_limit_gb} GB.${NC}"
 }
@@ -4514,23 +4575,27 @@ change_xray_user_billing_cycle() {
 	echo "0) Cancel"
 	read -p "Enter choice [0-2]: " cycle_choice || return 1
 
-	local clean_day="" cycle_day reset_usage
+	local clean_day="" cycle_day reset_usage reset_time=00:00 timezone
 	if [[ "$cycle_choice" = "2" ]]; then
 		read -p "Enter the day of the month [1-31]: " cycle_day || return 1
 		if ! clean_day=$(parse_decimal_range "$cycle_day" 1 31); then
 			echo -e "${RED}Invalid day. Must be between 1 and 31.${NC}"
 			return 1
 		fi
+		if [[ "${quota_data_dir:-xray}" == hysteria/config ]]; then
+			timezone=$(read_xray_quota_timezone) || return 1
+			reset_time=$(prompt_quota_reset_time "$timezone") || return 1
+		fi
 	elif [[ "$cycle_choice" != "1" ]]; then
 		return 0
 	fi
 
 	read -p "Do you also want to wipe their current traffic usage back to 0 GB? [y/N]: " reset_usage || return 1
-	with_proxy_quota_lock _change_xray_user_billing_cycle "$target_email" "$clean_day" "$reset_usage"
+	with_proxy_quota_lock _change_xray_user_billing_cycle "$target_email" "$clean_day" "$reset_usage" "$reset_time"
 }
 
 _change_xray_user_billing_cycle() {
-	local target_email=$1 clean_day=$2 reset_usage=$3
+	local target_email=$1 clean_day=$2 reset_usage=$3 reset_time=${4:-00:00}
 	[[ -f "${quota_data_dir:-xray}/user_limits.db" ]] || return 1
 
 	local resume_requested=0
@@ -4546,7 +4611,7 @@ _change_xray_user_billing_cycle() {
 	timezone=$(read_xray_quota_timezone) || return 1
 	new_anchor_epoch=$now_epoch
 	if [[ -n "$clean_day" ]]; then
-		new_anchor_epoch=$(quota_wall_time_epoch "2000-01-$(printf "%02d" "$clean_day") 00:00:00" "$timezone") || return 1
+		new_anchor_epoch=$(quota_wall_time_epoch "2000-01-$(printf "%02d" "$clean_day") ${reset_time}:00" "$timezone") || return 1
 	fi
 
 	local db_records
@@ -4753,6 +4818,22 @@ scheduled_hysteria_container() {
 	printf '%s\n' "$container_id"
 }
 
+quota_directory_visible() {
+	local directory=$1
+	[[ ! -d "${directory%/config}" || -x "${directory%/config}" ]] &&
+		[[ ! -d "$directory" || -x "$directory" ]]
+}
+
+quota_directories_visible() {
+	local directory
+	for directory in "$1/xray" "$1/hysteria/config"; do
+		if ! quota_directory_visible "$directory"; then
+			echo "Cannot verify quota configuration under $directory. Check directory permissions." >&2
+			return 1
+		fi
+	done
+}
+
 prepare_scheduled_quota_check() {
 	SUDO=""
 	XRAY_QUOTA_SCHEDULED=1
@@ -4768,19 +4849,32 @@ prepare_scheduled_quota_check() {
 		export XDG_RUNTIME_DIR="/run/user/$EUID"
 		export DOCKER_HOST="unix:///run/user/$EUID/docker.sock"
 	fi
-	if [[ -w xray && -r xray/server.jsonc && -r xray/user_limits.db && -r xray/user_limits.conf ]] &&
-		{ [[ "$EUID" -ne 0 ]] || trusted_root_quota_deployment "$PWD"; } &&
-		scheduled_xray_container >/dev/null 2>&1; then
-		return 0
+	quota_directories_visible "$PWD" || return 1
+	local found=0 failed=0
+	if [[ -f xray/user_limits.db ]]; then
+		found=1
+		if ! { [[ -w xray && -r xray/server.jsonc && -r xray/user_limits.db && -r xray/user_limits.conf ]] &&
+			{ [[ "$EUID" -ne 0 ]] || trusted_root_quota_deployment "$PWD"; } &&
+			scheduled_xray_container >/dev/null; }; then
+			echo "The scheduler cannot manage the Xray deployment or container." >&2
+			failed=1
+		fi
 	fi
-	if [[ -w hysteria && -w hysteria/config && -r hysteria/config/hysteria.yaml &&
-		-r hysteria/config/user_limits.db && -r hysteria/config/user_limits.conf ]] &&
-		{ [[ "$EUID" -ne 0 ]] || trusted_root_hysteria_quota_deployment "$PWD"; } &&
-		scheduled_hysteria_container >/dev/null 2>&1; then
-		return 0
+	if [[ -f hysteria/config/user_limits.db ]]; then
+		found=1
+		if ! { [[ -w hysteria && -w hysteria/config && -r hysteria/config/hysteria.yaml &&
+			-r hysteria/config/user_limits.db && -r hysteria/config/user_limits.conf ]] &&
+			{ [[ "$EUID" -ne 0 ]] || trusted_root_hysteria_quota_deployment "$PWD"; } &&
+			scheduled_hysteria_container >/dev/null; }; then
+			echo "The scheduler cannot manage the Hysteria 2 deployment or container." >&2
+			failed=1
+		fi
 	fi
-	echo "The scheduler needs access to a managed Xray or Hysteria 2 deployment and its Docker container." >&2
-	return 1
+	if [[ "$found" == 0 ]]; then
+		echo "No accessible Xray or Hysteria 2 quota database." >&2
+		return 1
+	fi
+	return "$failed"
 }
 
 read_quota_cron_state() {
@@ -4796,23 +4890,33 @@ read_quota_cron_state() {
 }
 
 quota_scheduler_account() {
-	local deployment=$1 uid
-	if trusted_root_quota_deployment "$deployment" || trusted_root_hysteria_quota_deployment "$deployment"; then
-		echo root
-		return
-	fi
-	uid=$(stat -c %u -- "$deployment") || return 1
-	if [[ "$uid" == 0 ]]; then
-		if [[ -f "$deployment/xray/user_limits.db" ]]; then
-			uid=$(stat -c %u -- "$deployment/xray") || return 1
-		else
-			uid=$(stat -c %u -- "$deployment/hysteria") || return 1
+	local deployment=$1 uid="" owner dir db
+	quota_directories_visible "$deployment" || return 1
+	for dir in xray hysteria; do
+		db="$deployment/$dir/user_limits.db"
+		[[ "$dir" != hysteria ]] || db="$deployment/hysteria/config/user_limits.db"
+		[[ -f "$db" ]] || continue
+		owner=$(stat -c %u -- "$deployment/$dir") || return 1
+		if [[ -n "$uid" && "$uid" != "$owner" ]]; then
+			echo "Xray and Hysteria 2 have different owners. A shared scheduler needs a common owner." >&2
+			return 1
 		fi
-	fi
-	if [[ "$uid" == 0 ]]; then
-		echo 'This deployment needs an admin-controlled path for a root job, or a non-root deployment owner with Docker access.' >&2
-		return 1
-	fi
+		uid=$owner
+		if [[ "$uid" == 0 ]]; then
+			if [[ "$dir" == xray ]]; then
+				trusted_root_quota_deployment "$deployment" || {
+					echo "Unsafe root ownership or permissions for Xray." >&2
+					return 1
+				}
+			else
+				trusted_root_hysteria_quota_deployment "$deployment" || {
+					echo "Unsafe root ownership or permissions for Hysteria 2." >&2
+					return 1
+				}
+			fi
+		fi
+	done
+	[[ -n "$uid" ]] || { echo "No quota database found." >&2; return 1; }
 	id -nu "$uid"
 }
 
@@ -5332,6 +5436,21 @@ apply_quota_scheduler() (
 			return 1
 		}
 	fi
+	# Automatic cleanup after deletion must only touch this deployment's jobs.
+	# Check the registration while holding the scheduler lock.
+	local scoped=0
+	if [[ "$method" == disabled && -n "$deployment" ]]; then
+		scoped=1
+		quota_directories_visible "$deployment" || return 1
+		[[ ! -f xray/user_limits.db && ! -f hysteria/config/user_limits.db ]] || return 0
+		[[ -z "$cron_scope" || "$cron_deployment" == "$deployment" ]] || return 0
+		if [[ -f "$PROXY_QUOTA_SERVICE_FILE" ]]; then
+			grep -Fxq "$XRAY_QUOTA_SCHEDULER_MARKER" "$PROXY_QUOTA_SERVICE_FILE" &&
+				grep -Fxq "WorkingDirectory=${deployment//%/%%}/." "$PROXY_QUOTA_SERVICE_FILE" || return 0
+		elif [[ -z "$cron_scope" ]]; then
+			return 0
+		fi
+	fi
 	if [[ "$new_scope" == system && "$cron_scope" != system && -e "$XRAY_QUOTA_CRON_FILE" ]]; then
 		echo "The cron file $XRAY_QUOTA_CRON_FILE already exists without a system cron registration." >&2
 		return 1
@@ -5339,6 +5458,7 @@ apply_quota_scheduler() (
 	local old_cron_scope=$cron_scope
 	if command -v crontab >/dev/null; then
 		for user in "$(id -un)" "${SUDO_USER:-}" root "$cron_account" "$account"; do
+			if [[ "$scoped" == 1 && ( "$cron_scope" != personal || "$user" != "$cron_account" ) ]]; then continue; fi
 			[[ "$user" =~ ^[A-Za-z0-9_.-]+[$]?$ ]] || continue
 			[[ -z "${personal_backed_up[$user]+set}" ]] || continue
 			id -u "$user" >/dev/null 2>&1 || continue
@@ -5413,7 +5533,7 @@ apply_quota_scheduler() (
 		cron_state_touched=1
 		$SUDO rm -f -- "$XRAY_QUOTA_CRON_STATE" || return 1
 	fi
-	if [[ "$method" != systemd && (-f "$PROXY_QUOTA_SERVICE_FILE" || "$old_service" == enabled* || "$old_service" == *'|1') ]]; then
+	if [[ "$method" != systemd && ("$scoped" == 0 || -f "$PROXY_QUOTA_SERVICE_FILE") && (-f "$PROXY_QUOTA_SERVICE_FILE" || "$old_service" == enabled* || "$old_service" == *'|1') ]]; then
 		service_touched=1
 		remove_quota_systemd_unit "$PROXY_QUOTA_SERVICE_FILE" "$old_service" || return 1
 	fi
@@ -5536,8 +5656,17 @@ show_xray_quota_auto_check_status() {
 	local service='unknown|0' schedules="" count=0 interval schedule
 	local cron_scope="" cron_account="" cron_deployment="" personal daemon="stopped"
 	echo 'Automatic proxy quota check status'
-	[[ ! -f xray/user_limits.db ]] || echo '  Xray quotas configured in this deployment'
-	[[ ! -f hysteria/config/user_limits.db ]] || echo '  Hysteria 2 quotas configured in this deployment'
+	local incomplete=0 directory label
+	for directory in xray hysteria/config; do
+		label=Xray
+		[[ "$directory" == xray ]] || label="Hysteria 2"
+		if ! quota_directory_visible "$directory"; then
+			echo "  $label quota configuration is not accessible to this account."
+			incomplete=1
+		elif [[ -f "$directory/user_limits.db" ]]; then
+			echo "  $label quotas configured in this deployment"
+		fi
+	done
 	if systemd_available; then
 		service=$(quota_systemd_unit_state proxy-quota-check.service) || return 1
 	fi
@@ -5551,8 +5680,14 @@ show_xray_quota_auto_check_status() {
 			"${PROXY_QUOTA_SERVICE_FILE##*/}" "${service%%|*}" "$([[ "${service#*|}" == 1 ]] && echo yes || echo no)" "${interval:+, every $interval}"
 	fi
 	if cron_quota_running; then daemon=running; fi
-	read_quota_cron_state || true
-	if [[ "$cron_scope" == system && -f "$XRAY_QUOTA_CRON_FILE" ]]; then
+	if [[ -f "$XRAY_QUOTA_CRON_STATE" ]] && ! read_quota_cron_state; then
+		echo "  Cannot verify the cron registration."
+		incomplete=1
+	fi
+	if [[ "$cron_scope" == system && ! -r "$XRAY_QUOTA_CRON_FILE" ]]; then
+		echo "  Cannot verify the registered system cron job."
+		incomplete=1
+	elif [[ "$cron_scope" == system ]]; then
 		schedules=$(cron_quota_schedules <"$XRAY_QUOTA_CRON_FILE") || return 1
 		while IFS= read -r schedule; do
 			[[ -n "$schedule" ]] || continue
@@ -5572,8 +5707,13 @@ show_xray_quota_auto_check_status() {
 				"$cron_account" "$daemon" "$schedule" "${interval:+ (every $interval)}"
 			count=$((count + 1))
 		done <<<"$schedules"
+	elif [[ "$cron_scope" == personal ]]; then
+		echo "  Cannot inspect the personal crontab for $cron_account."
+		incomplete=1
 	fi
-	if [[ "$count" -eq 0 ]]; then
+	if [[ "$incomplete" == 1 ]]; then
+		echo "  Status is incomplete. Run with sudo to verify protected settings."
+	elif [[ "$count" -eq 0 ]]; then
 		echo '  Automatic checks: no enabled systemd or cron job found.'
 		echo '  Set a check interval in quota menu option 6.'
 	elif [[ "$count" -gt 1 ]]; then
@@ -5660,14 +5800,14 @@ save_hysteria_user_change() (
 		bounds=$(calculate_cycle_bounds "$now" "$now" "$timezone") || return 1
 		records+="${records:+$'\n'}$username|$username|$limit|$now|${bounds%%|*}|${bounds##*|}|0|0|active"
 		link="hysteria2://$username:$password@$endpoint#Hysteria%202-$username"
-		{ awk '1' "$auth" && printf '%s|%s|%s\n' "$username" "$password" "$limit"; } >"$work/auth-users" || return 1
+		{ cut -d '|' -f 1,2 "$auth" && printf '%s|%s\n' "$username" "$password"; } >"$work/auth-users" || return 1
 		{ awk '1' "$link_source" && printf '%s\n' "$link"; } >"$work/hysteria_links.txt" || return 1
 		# Authentication only succeeds when both the quota record and credential exist.
 		files=("$db" "$links" "$auth")
 	else
 		records=$(awk -F'|' -v name="$username" 'NF && $1 != name' <<<"$records") || return 1
 		metadata=$(awk -F'|' -v name="$username" '$1 != "# quota-closed" || $3 != name' <<<"$metadata") || return 1
-		awk -F'|' -v name="$username" '$1 != name' "$auth" >"$work/auth-users" || return 1
+		awk -F'|' -v name="$username" '$1 != name {print $1 "|" $2}' "$auth" >"$work/auth-users" || return 1
 		awk -v prefix="hysteria2://$username:" 'index($0, prefix) != 1' "$link_source" >"$work/hysteria_links.txt" || return 1
 		files=("$auth" "$db" "$links")
 	fi
@@ -5719,6 +5859,17 @@ remove_hysteria_user() {
 	local username quota_data_dir=hysteria/config
 	username=$(select_quota_user) || return 0
 	with_hysteria_quota_lock save_hysteria_user_change remove "$username"
+}
+
+prompt_optional_link_address() {
+	local address
+	while true; do
+		read -r -p "Server IP/domain for the new user (leave empty to skip links): " address || return 0
+		if [[ -z "$address" ]] || require_valid_server_address "$address"; then
+			printf '%s\n' "$address"
+			return 0
+		fi
+	done
 }
 
 add_xray_user() {
@@ -5774,10 +5925,9 @@ add_xray_user() {
 	fi
 
 	local server_addr remarks sni_domain xhttp_path private_key public_key=""
-	read -p "Enter server IP/domain for new user's links (leave empty to skip link output): " server_addr || return 1
-
+	echo -e "${GREEN}Added Xray user: ${user_id} (UUID: ${uuid})${NC}"
+	server_addr=$(prompt_optional_link_address)
 	if [[ -n "$server_addr" ]]; then
-		require_valid_server_address "$server_addr" || return 1
 		if ensure_jq; then
 			read -p "Enter remarks prefix [Default: xray]: " remarks || return 1
 			remarks=${remarks:-xray}
@@ -5831,8 +5981,6 @@ add_xray_user() {
 			echo -e "${YELLOW}Added user, but 'jq' is unavailable so a link could not be generated automatically.${NC}"
 		fi
 	fi
-
-	echo -e "${GREEN}Added Xray user: ${user_id} (UUID: ${uuid})${NC}"
 }
 
 remove_xray_user() {
@@ -5925,9 +6073,9 @@ add_shadowsocks_user() {
 	method=$(jq -r '.method' "$ss_config")
 	ss_port=$(jq -r '.server_port' "$ss_config")
 
-	read -p "Enter server IP/domain for new user's SS link (leave empty to skip link output): " server_addr || return 1
+	echo -e "${GREEN}Added Shadowsocks user: ${user_name}${NC}"
+	server_addr=$(prompt_optional_link_address)
 	if [[ -n "$server_addr" ]]; then
-		require_valid_server_address "$server_addr" || return 1
 		read -p "Enter remarks prefix [Default: shadowsocks_rust]: " remarks || return 1
 		remarks=${remarks:-shadowsocks_rust}
 		local server_uri_host fragment_url
@@ -5943,8 +6091,6 @@ add_shadowsocks_user() {
 			printf '%s\n' "$link" >>shadowsocks/ss_links.txt
 		) || return 1
 	fi
-
-	echo -e "${GREEN}Added Shadowsocks user: ${user_name}${NC}"
 }
 
 remove_shadowsocks_user() {
@@ -6382,8 +6528,10 @@ run_main_menu() {
 			echo "1) Xray"
 			echo "2) Hysteria 2"
 			echo "3) Shadowsocks"
-			read -r -p "Enter your choice [1-3]: " delete_choice || return 1
+			echo "0) Back"
+			read -r -p "Enter your choice [0-3]: " delete_choice || return 0
 			case $delete_choice in
+			0) ;;
 			1)
 				delete_xray || true
 				;;
@@ -6468,18 +6616,17 @@ main() {
 	fi
 
 	case "${1:-}" in
-	--quota-check)
-		if ! ensure_docker_compose; then
+	--quota-check|--quota-daemon)
+		if ! command -v jq >/dev/null; then
+			echo "Quota checks require jq. Install jq before running $1." >&2
 			return 1
 		fi
-		check_and_apply_proxy_quotas
-		return
-		;;
-	--quota-daemon)
-		if ! ensure_docker_compose; then
-			return 1
+		ensure_docker_compose || return 1
+		if [[ "$1" == --quota-check ]]; then
+			check_and_apply_proxy_quotas
+		else
+			run_xray_quota_daemon "$daemon_interval"
 		fi
-		run_xray_quota_daemon "$daemon_interval"
 		return
 		;;
 	--quota-check-status)

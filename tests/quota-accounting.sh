@@ -202,4 +202,22 @@ fixture_stats_error=""
 	grep -Fxq configured scheduler-calls
 )
 
+for option in --quota-check --quota-daemon; do
+	if (PATH=/nonexistent; main "$option" "$PWD") >output 2>&1; then fail "Accepted $option without jq"; fi
+	grep -q 'require jq' output
+done
+
+for amount in 1 2 1048576; do
+	seed 1 "$amount" 0 active "# quota-sample||$fixture_now"
+	case $amount in
+	1) expected='1 byte' ;;
+	2) expected='2 bytes' ;;
+	*) expected='1.00 MiB' ;;
+	esac
+	for traffic in '' missing-traffic.json; do
+		show_xray_quota_status "$traffic" >status
+		grep -Fq "usage=$expected /" status
+	done
+done
+
 echo 'Quota accounting regression tests passed.'
