@@ -16,6 +16,9 @@ fail() {
 	exit 1
 }
 
+# This fixture has no running server. Only the reload stub simulates failures.
+docker() { [[ $1 == ps && $2 == -q ]]; }
+
 reload_xray_container() {
 	printf 'reload\n' >>"$fixture_dir/reloads"
 	if [[ -f "$fixture_dir/fail-once" ]]; then

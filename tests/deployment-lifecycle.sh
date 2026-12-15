@@ -176,7 +176,7 @@ if run_xray_install n; then fail 'Reinstall overwrote Xray'; fi
 cmp before.jsonc xray/server.jsonc
 assert_no_stage '.xray.*'
 
-checkpoint_xray_quota_usage() { :; }
+checkpoint_proxy_quota_usage() { :; }
 (
 	cp xray/server.jsonc original
 	cp xray/vless_links.txt links
@@ -196,7 +196,7 @@ checkpoint_xray_quota_usage() { :; }
 	validate_xray_config() {
 		[[ $1 == sha256:pinned ]] && grep -q changed.org "$2" && [[ -e valid ]]
 	}
-	reload_xray_container() { echo reload >>restarts; }
+	reload_xray_container() { echo reload >>restarts; wait_for_xray_image "$3" xray/server.jsonc; }
 	wait_for_xray_image() {
 		[[ "$1" == sha256:pinned ]] && { [[ -e ready ]] || cmp -s original "$2"; }
 	}
@@ -210,7 +210,7 @@ checkpoint_xray_quota_usage() { :; }
 	cmp links xray/vless_links.txt
 	(
 		container_running=false
-		checkpoint_xray_quota_usage() { echo checkpoint >>unexpected; }
+		checkpoint_proxy_quota_usage() { echo checkpoint >>unexpected; }
 		reload_xray_container() { echo restart >>unexpected; }
 		wait_for_xray_image() { echo wait >>unexpected; return 1; }
 		change_xray_reality_target >output 2>&1
@@ -407,11 +407,12 @@ new_case xray-empty-key
 	: >xray/user_limits.db
 	echo '{"inbounds":[{"protocol":"vless","streamSettings":{"realitySettings":{"serverNames":["example.org"],"privateKey":""},"xhttpSettings":{"path":"/abc"}}}]}' >xray/server.jsonc
 	generate_uuid() { echo fixture; }
-	read_xray_quota_timezone() { echo UTC; }
+	docker() { [[ $1 == ps ]]; }
+	read_proxy_quota_timezone() { echo UTC; }
 	apply_xray_quota_client_update() { echo "$1" >xray/user_limits.db; }
 	add_xray_user <<<$'n\nbad/path\nexample.org\ntest' >output 2>errors
 	grep -q 'Server address' errors
-	grep -q 'could not generate a link' output
+	grep -q 'could not generate a link' errors
 	grep -q '|fixture|' xray/user_limits.db
 )
 
@@ -442,7 +443,7 @@ new_case hysteria-file-checkpoint
 (
 	setup_hysteria latest
 	scheduled_hysteria_container() { echo hysteria; }
-	docker() { [[ $1 == inspect ]] && echo true; }
+	docker() { echo true; }
 	mkdir -p work/next
 	echo changed >work/next/hysteria.yaml
 	cp hysteria/config/hysteria.yaml original
@@ -493,10 +494,10 @@ new_case hysteria-file-checkpoint
 	auth=hysteria/config/auth-users
 	awk -F'|' 'NF != 2 {exit 1}' "$auth"
 	sed -i 's/$/|123/' "$auth"
-	change_xray_user_limit <<<$'1\n25' >output 2>&1
+	change_proxy_user_limit <<<$'1\n25' >output 2>&1
 	awk -F'|' 'NF != 2 {exit 1}' "$auth"
 	grep -q '^user1|user1|25|' hysteria/config/user_limits.db
-	change_xray_user_billing_cycle <<<$'y\n2\n15\n25:61\n15:30\nn' >output 2>errors
+	change_proxy_user_billing_cycle <<<$'y\n2\n15\n25:61\n15:30\nn' >output 2>errors
 	grep -q '24-hour' errors
 	anchor=$(get_quota_db_records | cut -d'|' -f4)
 	[[ $(date -u -d "@$anchor" '+%d %H:%M') == '15 15:30' ]]
@@ -532,9 +533,10 @@ new_case offline-edits
 	if add_shadowsocks_user <<<'' >output 2>&1; then fail 'Ignored failed container lookup'; fi
 	cmp original shadowsocks/server.json
 	mode=running
+	wait_for_proxy_image() { echo "ready $1" >>../actions; }
 	reload_xray_container >output
 	reload_shadowsocks_container >output
-	[[ $(cat actions) == $'compose restart xray\ncompose restart ssserver' ]]
+	[[ $(cat actions) == $'compose restart xray\nready xray\ncompose restart ssserver\nready ssserver' ]]
 )
 
 new_case restore-proxies

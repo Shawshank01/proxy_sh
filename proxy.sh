@@ -19,7 +19,7 @@ set -euo pipefail
 #
 
 # --- Configuration & Colors ---
-SCRIPT_VERSION="7.3.9"
+SCRIPT_VERSION="7.3.10"
 DEFAULT_UUIDS=1
 DEFAULT_SHORTIDS=1
 DEFAULT_SS_USERS=1
@@ -597,16 +597,26 @@ check_environment() {
 # --- Shared container lifecycle ---
 
 reload_running_proxy() {
-	local directory=$1 service=$2 container=$3 label=$4 running
+	local service=$1 reload_action=${2:-normal} recovery_var=${3:-} expected_image=${4:-}
+	local directory container label running
+	case "$service" in
+	xray) directory=xray; container=xray_server; label=Xray ;;
+	ssserver) directory=shadowsocks; container=ssserver; label=Shadowsocks ;;
+	*) return 1 ;;
+	esac
 	running=$($SUDO docker ps -q -f "name=^/${container}\$") || return 1
-	if [[ -z "$running" ]]; then
+	if [[ -z "$running" && "$reload_action" != recover ]]; then
 		echo "$label is not running. Saved changes will apply on the next start."
 		return 0
 	fi
+	# Tell the transaction to restart the restored config even if the
+	# candidate exits during readiness checks.
+	if [[ -n "$recovery_var" ]]; then printf -v "$recovery_var" '%s' recover; fi
 	if [[ "${XRAY_QUOTA_SCHEDULED:-0}" == 1 && "$service" == xray ]]; then
 		local container_id
 		container_id=$(scheduled_xray_container) || return 1
-		docker restart "$container_id"
+		docker restart "$container_id" || return 1
+		wait_for_xray_image "" xray/server.jsonc
 		return
 	fi
 	if [[ ! -f "$directory/docker-compose.yml" ]]; then
@@ -618,15 +628,19 @@ reload_running_proxy() {
 		echo -e "${RED}Failed to reload $label container.${NC}" >&2
 		return 1
 	fi
+	if ! (cd "$directory" && wait_for_proxy_image "$service" "$expected_image"); then
+		echo "$label failed readiness checks after reload." >&2
+		return 1
+	fi
 	echo -e "${GREEN}$label container reloaded successfully.${NC}"
 }
 
 reload_xray_container() {
-	reload_running_proxy xray xray xray_server Xray
+	reload_running_proxy xray "$@"
 }
 
 reload_shadowsocks_container() {
-	reload_running_proxy shadowsocks ssserver ssserver Shadowsocks
+	reload_running_proxy ssserver "$@"
 }
 
 compose_service_image() {
@@ -848,7 +862,7 @@ apply_proxy_image_change() (
 
 	if [[ "$old_running" == true ]]; then
 		case $service in
-		xray) (cd .. && checkpoint_xray_quota_usage) || return 1 ;;
+		xray) (cd .. && checkpoint_proxy_quota_usage strict) || return 1 ;;
 		hysteria)
 			if ! (cd .. && checkpoint_hysteria_traffic strict); then
 				echo "Could not save Hysteria 2 traffic before switching images. Update cancelled." >&2
@@ -872,30 +886,28 @@ apply_proxy_image_change() (
 	echo -e "${GREEN}$service_name is ready on $target_image.${NC}"
 )
 
+report_proxy_version() {
+	local label=$1 version
+	shift
+	if version=$(timeout 5s $SUDO docker exec "$@" 2>/dev/null |
+		awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^v?[0-9]+\.[0-9]+/ && !found) { print $i; found=1 } }') &&
+		[[ -n "$version" ]]; then
+		printf '%s version: %s\n' "$label" "$version"
+	else
+		echo -e "${YELLOW}Could not read the running $label version.${NC}" >&2
+	fi
+}
+
 change_xray_image() {
 	ensure_docker_compose && ensure_jq || return 1
 	with_xray_quota_lock apply_proxy_image_change xray Xray xray_server "$@" || return
-
-	local version
-	if version=$(timeout 5s $SUDO docker exec xray_server xray version 2>/dev/null |
-		awk '$1 == "Xray" && NF > 1 { print $2 }') && [[ -n "$version" ]]; then
-		printf 'Xray version: %s\n' "$version"
-	else
-		echo -e "${YELLOW}Could not read the running Xray version.${NC}" >&2
-	fi
+	report_proxy_version Xray xray_server xray version
 }
 
 change_hysteria_image() {
 	ensure_docker_compose || return 1
 	with_hysteria_quota_lock apply_proxy_image_change hysteria "Hysteria 2" hysteria "$@" || return
-
-	local version
-	if version=$(timeout 5s $SUDO docker exec hysteria hysteria version 2>/dev/null |
-		awk '$1 == "Version:" && NF > 1 { print $2 }') && [[ -n "$version" ]]; then
-		printf 'Hysteria 2 version: %s\n' "$version"
-	else
-		echo -e "${YELLOW}Could not read the running Hysteria 2 version.${NC}" >&2
-	fi
+	report_proxy_version "Hysteria 2" hysteria hysteria version
 }
 
 update_xray() {
@@ -904,16 +916,8 @@ update_xray() {
 
 change_shadowsocks_image() {
 	ensure_docker_compose || return 1
-	apply_proxy_image_change ssserver Shadowsocks ssserver "$@" || return
-
-	local version
-	if version=$(timeout 5s $SUDO docker exec ssserver ssserver --version 2>/dev/null |
-		awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^v?[0-9]+\.[0-9]+/) { print $i; break } }') &&
-		[[ -n "$version" ]]; then
-		printf 'Shadowsocks version: %s\n' "$version"
-	else
-		echo -e "${YELLOW}Could not read the running Shadowsocks version.${NC}" >&2
-	fi
+	with_shadowsocks_lock apply_proxy_image_change ssserver Shadowsocks ssserver "$@" || return
+	report_proxy_version Shadowsocks ssserver ssserver --version
 }
 
 update_shadowsocks() {
@@ -1031,7 +1035,7 @@ restore_xray() {
 }
 
 restore_shadowsocks() {
-	restore_container Shadowsocks ssserver shadowsocks ssserver
+	with_shadowsocks_lock restore_container Shadowsocks ssserver shadowsocks ssserver
 }
 
 restore_hysteria() {
@@ -1205,8 +1209,20 @@ delete_hysteria() {
 	disable_deleted_deployment_scheduler
 }
 
+with_shadowsocks_lock() (
+	local lock_fd
+	exec {lock_fd}<shadowsocks || return 1
+	flock -x -w 10 "$lock_fd" || {
+		echo "Could not lock the Shadowsocks deployment." >&2
+		return 1
+	}
+	[[ shadowsocks -ef /proc/self/fd/$lock_fd ]] || return 1
+	"$@"
+)
+
 delete_shadowsocks() {
-	delete_container "Shadowsocks" "shadowsocks"
+	[[ -d shadowsocks ]] || return 0
+	with_shadowsocks_lock delete_container "Shadowsocks" "shadowsocks"
 }
 
 # --- Xray installation ---
@@ -1499,7 +1515,7 @@ install_xray() (
 	local num_uuids QUOTA_TIMEZONE KEYS PRIVATE_KEY PUBLIC_KEY DERIVED
 	local SERVER_SHORTIDS USED_SHORTIDS sid_idx shortid
 	local QUOTA_DB_LINES USED_EMAILS USER_UUIDS USER_EMAILS USER_LIMITS
-	local i uuid user_email set_limit user_limit_gb user_anchor_now cycle_bounds user_cycle_start user_cycle_end
+	local i uuid user_email set_limit user_limit_gb cycle_bounds user_cycle_start user_cycle_end
 	local default_anchor_epoch has_quota_limits cycle_type_choice cycle_day clean_day now_epoch u_email u_uuid u_limit u_anchor
 	local XHTTP_PATH REALITY_TARGET REALITY_SERVER_NAMES
 	local REALITY_FALLBACK_ADDRESS REALITY_FALLBACK_PORT
@@ -1561,7 +1577,7 @@ install_xray() (
 	# Generate server-level shared shortIds
 	SERVER_SHORTIDS=()
 	declare -A USED_SHORTIDS
-	for sid_idx in $(seq 1 $DEFAULT_SHORTIDS); do
+	for ((sid_idx = 1; sid_idx <= DEFAULT_SHORTIDS; sid_idx++)); do
 		while true; do
 			shortid=$(openssl rand -hex 4) # Generates 8 characters
 			if [[ -z "${USED_SHORTIDS[$shortid]:-}" ]]; then
@@ -2057,9 +2073,9 @@ change_xray_reality_target() {
 }
 
 reload_xray_if_running() {
-	local running=$1 image_id=$2 config_file=$3
+	local running=$1 image_id=$2
 	[[ "$running" == true ]] || return 0
-	reload_xray_container && wait_for_xray_image "$image_id" "$config_file"
+	reload_xray_container recover "" "$image_id"
 }
 
 apply_xray_reality_target() {
@@ -2127,6 +2143,10 @@ apply_xray_reality_target() {
 		apply_preserved_file_metadata "$links_file" "$tmp_links"
 	fi
 
+	if [[ "$running" == true ]] && ! checkpoint_proxy_quota_usage strict; then
+		rm -f -- "$tmp_config" "$config_backup" "$tmp_links"
+		return 1
+	fi
 	apply_preserved_file_metadata "$config_file" "$tmp_config"
 	if ! mv "$tmp_config" "$config_file"; then
 		rm -f "$tmp_links" "$tmp_config"
@@ -2134,14 +2154,13 @@ apply_xray_reality_target() {
 	fi
 
 	if [[ "$running" == true ]]; then
-		checkpoint_xray_quota_usage
 		echo "Restarting Xray with the new Reality target..."
 	fi
-	if ! reload_xray_if_running "$running" "$image_id" "$config_file" ||
+	if ! reload_xray_if_running "$running" "$image_id" ||
 		{ [[ -n "$tmp_links" ]] && ! mv "$tmp_links" "$links_file"; }; then
 		rm -f "$tmp_links"
 		if cp -p "$config_backup" "$config_file" &&
-			reload_xray_if_running "$running" "$image_id" "$config_file"; then
+			reload_xray_if_running "$running" "$image_id"; then
 			echo -e "${RED}Reality target change failed. The previous configuration was restored.${NC}"
 		else
 			echo -e "${RED}Could not restore the previous Xray configuration.${NC}" >&2
@@ -2512,8 +2531,12 @@ apply_hysteria_file_update() (
 		return 0
 	fi
 
-	container=$(scheduled_hysteria_container) || return 1
-	running=$($SUDO docker inspect --type container -f '{{.State.Running}}' "$container") || return 1
+	container=$($SUDO docker ps -aq -f 'name=^/hysteria$') || return 1
+	running=false
+	if [[ -n "$container" ]]; then
+		container=$(scheduled_hysteria_container) || return 1
+		running=$($SUDO docker inspect --type container -f '{{.State.Running}}' "$container") || return 1
+	fi
 	if [[ "$running" == true ]] && ! checkpoint_hysteria_traffic strict; then
 		echo "Could not save Hysteria 2 quota usage before restarting. Hysteria 2 $subject update cancelled." >&2
 		return 1
@@ -3288,7 +3311,7 @@ prompt_select_timezone() {
 	printf -v "$tz_result_var" '%s' "$selected_tz"
 }
 
-read_xray_quota_timezone() {
+read_proxy_quota_timezone() {
 	local conf_file="${quota_data_dir:-xray}/user_limits.conf"
 	local tz="$DEFAULT_QUOTA_TIMEZONE"
 
@@ -3419,8 +3442,8 @@ parse_quota_db_line() {
 	fi
 
 	[[ "$limit_gb" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
-	[[ ${#limit_gb} -lt ${#MAX_USER_LIMIT_GB} ||
-		(${#limit_gb} -eq ${#MAX_USER_LIMIT_GB} && ! "$limit_gb" > "$MAX_USER_LIMIT_GB") ]]
+	# Bound the digit count before using Bash signed integer arithmetic.
+	[[ ${#limit_gb} -le ${#MAX_USER_LIMIT_GB} ]] && ((10#$limit_gb <= MAX_USER_LIMIT_GB))
 }
 
 get_quota_accounting_metadata() {
@@ -3547,7 +3570,7 @@ finish_xray_quota_client_update() {
 			cp -p "$work_dir/previous.jsonc" "$work_dir/restore.jsonc" &&
 				mv -f "$work_dir/restore.jsonc" "$config_file" || restored=0
 			if [[ "$restored" -eq 1 && "$reload_attempted" -eq 1 ]]; then
-				reload_xray_container || restored=0
+				reload_xray_container "$reload_mode" || restored=0
 			fi
 		fi
 		if [[ "$restored" -ne 1 ]]; then
@@ -3572,12 +3595,13 @@ apply_xray_quota_client_update() (
 		return 1
 	fi
 
-	local work_dir metadata changed rollback_needed=0 config_replaced=0 reload_attempted=0
+	local work_dir metadata changed rollback_needed=0 config_replaced=0 reload_attempted=0 reload_mode=normal
 	work_dir=$(mktemp -d "$PWD/xray/.quota-update.XXXXXX") || return 1
 	trap 'finish_xray_quota_client_update "$?"' EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 
+	stage_user_links xray/vless_links.txt "$work_dir/links" "${3:-}" "${4:-}" || return 1
 	cp -p "$db_file" "$work_dir/previous.db" || return 1
 	cp -p "$config_file" "$work_dir/previous.jsonc" || return 1
 	if [[ $# -ge 2 ]]; then
@@ -3610,10 +3634,13 @@ apply_xray_quota_client_update() (
 		config_replaced=1
 		mv -f "$work_dir/next.jsonc" "$config_file" || return 1
 		reload_attempted=1
-		if ! reload_xray_container; then
+		if ! reload_xray_container normal reload_mode; then
 			echo -e "${RED}Xray reload failed after updating clients.${NC}" >&2
 			return 1
 		fi
+	fi
+	if [[ -f "$work_dir/links" ]]; then
+		mv -fT -- "$work_dir/links" xray/vless_links.txt || return 1
 	fi
 	rollback_needed=0
 )
@@ -3709,7 +3736,7 @@ collect_xray_user_stats() {
 
 # Store accounting metadata in comment lines alongside user records.
 # The collector and all quota writes hold the same lock.
-refresh_xray_quota_accounting() {
+refresh_proxy_quota_accounting() {
 	local mode=${1:-quiet}
 	local stats_map_file result generation sample_epoch started_epoch stats_error
 	local db_records metadata previous_generation="" previous_sample=""
@@ -3776,7 +3803,7 @@ refresh_xray_quota_accounting() {
 
 	local now_epoch timezone new_run=0
 	now_epoch=${sample_epoch:-$(date +%s)}
-	timezone=$(read_xray_quota_timezone) || return 1
+	timezone=$(read_proxy_quota_timezone) || return 1
 	if [[ -n "$generation" && -n "$previous_generation" && "$generation" != "$previous_generation" ]]; then
 		new_run=1
 	fi
@@ -3848,8 +3875,11 @@ refresh_xray_quota_accounting() {
 	local new_metadata="# quota-sample|${generation:-$previous_generation}|${sample_epoch:-$previous_sample}"
 	new_metadata+="${closed_lines:+$'\n'$closed_lines}"
 	if [[ "$db_lines" != "$db_records" || "$new_metadata" != "$metadata" ]]; then
-		save_quota_db_content "$db_lines" "$new_metadata"
+		save_quota_db_content "$db_lines" "$new_metadata" || return 1
 	fi
+	# Keep cycle boundaries current during a failed sample, but defer any
+	# enforcement restart until we can account for the outgoing counters.
+	if [[ "$mode" == enforce && -n "$stats_error" ]]; then return 1; fi
 }
 
 # --- Hysteria traffic accounting ---
@@ -3946,10 +3976,10 @@ checkpoint_hysteria_traffic() {
 	if [[ -f hysteria/config/user_limits.db ]]; then
 		local quota_data_dir=hysteria/config
 		if [[ "$mode" == strict ]]; then
-			with_proxy_quota_lock refresh_xray_quota_accounting strict
+			with_proxy_quota_lock refresh_proxy_quota_accounting strict
 			return
 		fi
-		with_proxy_quota_lock checkpoint_xray_quota_usage
+		with_proxy_quota_lock checkpoint_proxy_quota_usage
 		return
 	fi
 	checkpoint_hysteria_traffic_only "$mode"
@@ -3958,7 +3988,15 @@ checkpoint_hysteria_traffic() {
 checkpoint_hysteria_traffic_only() {
 	local mode=$1
 	local address secret
-	read -r address secret < <(read_hysteria_traffic_endpoint) || return 0
+	if ! read -r address secret < <(read_hysteria_traffic_endpoint); then
+		# Legacy deployments may have no traffic API at all.
+		local result=0
+		grep -Eq '^[[:space:]]*trafficStats[[:space:]]*:' hysteria/config/hysteria.yaml || result=$?
+		if [[ $result == 1 ]]; then return 0; fi
+		echo "Cannot read the configured Hysteria 2 traffic endpoint." >&2
+		[[ "$mode" != strict ]] || return 1
+		return 0
+	fi
 	if ! sample_hysteria_traffic "$address" "$secret"; then
 		echo "Could not refresh Hysteria 2 traffic. Showing the last saved sample if available." >&2
 		[[ "$mode" != strict ]] || return 1
@@ -3995,11 +4033,13 @@ disconnect_hysteria_users() {
 	local users=$1 address secret online container_id
 	read -r address secret < <(read_hysteria_traffic_endpoint) || return 1
 	online=$(hysteria_traffic_request "$address" "$secret" online) || return 1
-	jq -e 'type == "object"' <<<"$online" >/dev/null || return 1
-	if ! jq -e --argjson users "$users" '. as $online | any($users[]; ($online[.] // 0) > 0)' \
-		<<<"$online" >/dev/null; then
-		return 0
-	fi
+	local connected
+	connected=$(jq -r --argjson users "$users" '
+		if type != "object" then error("invalid online session map")
+		else . as $online | any($users[]; ($online[.] // 0) > 0) end
+	' <<<"$online") || return 1
+	[[ "$connected" != false ]] || return 0
+	[[ "$connected" == true ]] || return 1
 
 	# Hysteria's /kick marks only the next session that logs traffic. Restart
 	# once to retire every existing session after saving the denied accounts.
@@ -4017,10 +4057,10 @@ hysteria_lifetime_traffic_rows() {
 }
 
 show_refreshed_quota_status() {
-	if ! with_proxy_quota_lock refresh_xray_quota_accounting status; then
+	if ! with_proxy_quota_lock refresh_proxy_quota_accounting status; then
 		echo "Live usage unavailable. Showing the last saved snapshot."
 	fi
-	show_xray_quota_status "$@"
+	show_selected_quota_status "$@"
 }
 
 show_proxy_quota_status() {
@@ -4057,14 +4097,24 @@ show_proxy_quota_status() {
 	fi
 }
 
-checkpoint_xray_quota_usage() {
-	[[ -f "${quota_data_dir:-xray}/user_limits.db" && -f "${quota_data_dir:-xray}/user_limits.conf" ]] || return 0
-	if ! refresh_xray_quota_accounting strict; then
+checkpoint_proxy_quota_usage() {
+	local directory=${quota_data_dir:-xray}
+	[[ -f "$directory/user_limits.db" ]] || return 0
+	if [[ ! -f "$directory/user_limits.conf" && -s "$directory/user_limits.db" ]]; then
+		echo "Missing quota settings in $directory." >&2
+		[[ ${1:-} != strict ]] || return 1
+		return 0
+	fi
+	if ! refresh_proxy_quota_accounting strict; then
+		if [[ ${1:-} == strict ]]; then
+			echo "Could not save quota counters. Change cancelled." >&2
+			return 1
+		fi
 		echo -e "${YELLOW}Continuing without a fresh quota checkpoint.${NC}" >&2
 	fi
 }
 
-check_and_apply_xray_quotas() {
+check_selected_proxy_quotas() {
 	if [[ "${XRAY_QUOTA_SCHEDULED:-0}" -eq 1 ]]; then
 		if [[ "${quota_data_dir:-xray}" == hysteria/config ]]; then
 			if [[ "$EUID" -eq 0 ]] && ! trusted_root_hysteria_quota_deployment "$PWD"; then
@@ -4078,10 +4128,10 @@ check_and_apply_xray_quotas() {
 		fi
 		[[ "${quota_data_dir:-xray}" == hysteria/config ]] || scheduled_xray_container >/dev/null || return 1
 	fi
-	with_proxy_quota_lock _check_and_apply_xray_quotas_internal "$@"
+	with_proxy_quota_lock _check_selected_proxy_quotas_internal "$@"
 }
 
-_check_and_apply_xray_quotas_internal() {
+_check_selected_proxy_quotas_internal() {
 	if [[ ! -f "${quota_data_dir:-xray}/user_limits.db" || ! -f "${quota_data_dir:-xray}/user_limits.conf" ]]; then
 		echo -e "${RED}Quota files not found for the selected proxy.${NC}"
 		return 1
@@ -4089,16 +4139,16 @@ _check_and_apply_xray_quotas_internal() {
 
 	# Commit accounting before changing access. If the enforcement restart
 	# fails, its rollback keeps the bytes measured by the outgoing process.
-	refresh_xray_quota_accounting || return 1
+	refresh_proxy_quota_accounting enforce || return 1
 	local db_records metadata
 	db_records=$(get_quota_db_records) || return 1
 	metadata=$(get_quota_accounting_metadata) || return 1
 	local -A resume_users=()
-	local kind close_email close_uuid close_start close_end close_usage resume_flag new_metadata=""
+	local kind close_uuid resume_flag new_metadata=""
 	local metadata_line
 	while IFS= read -r metadata_line; do
 		[[ -n "$metadata_line" ]] || continue
-		IFS='|' read -r kind close_email close_uuid close_start close_end close_usage resume_flag <<<"$metadata_line"
+		IFS='|' read -r kind _ close_uuid _ _ _ resume_flag <<<"$metadata_line"
 		if [[ "$kind" == '# quota-closed' && -n "$close_uuid" && "$resume_flag" == 1 ]]; then
 			resume_users["$close_uuid"]=1
 			metadata_line="${metadata_line%|*}|0"
@@ -4144,16 +4194,20 @@ _check_and_apply_xray_quotas_internal() {
 }
 
 check_and_apply_proxy_quotas() {
-	local quota_data_dir=xray status=0 found=0
-	if [[ -f xray/user_limits.db ]]; then
+	local quota_data_dir status=0 found=0
+	for quota_data_dir in xray hysteria/config; do
+		if ! quota_directory_visible "$quota_data_dir"; then
+			echo "Cannot access $quota_data_dir for quota checks." >&2
+			status=1
+			continue
+		fi
+		[[ -f "$quota_data_dir/user_limits.db" ]] || continue
 		found=1
-		check_and_apply_xray_quotas "$@" || status=1
-	fi
-	if [[ -f hysteria/config/user_limits.db ]]; then
-		found=1
-		quota_data_dir=hysteria/config
-		check_and_apply_xray_quotas "$@" || status=1
-	fi
+		if ! check_selected_proxy_quotas "$@"; then
+			echo "Quota check failed for $quota_data_dir." >&2
+			status=1
+		fi
+	done
 	if [[ "$found" -eq 0 ]]; then
 		echo "No Xray or Hysteria 2 quotas are configured." >&2
 		return 1
@@ -4161,7 +4215,7 @@ check_and_apply_proxy_quotas() {
 	return "$status"
 }
 
-show_xray_quota_status() {
+show_selected_quota_status() {
 	local db_file="${quota_data_dir:-xray}/user_limits.db"
 	local traffic_file=${1:-} traffic_summary traffic_user traffic_totals=""
 	local -A traffic_by_user=() shown_users=()
@@ -4172,7 +4226,7 @@ show_xray_quota_status() {
 	fi
 
 	local timezone
-	timezone=$(read_xray_quota_timezone) || return 1
+	timezone=$(read_proxy_quota_timezone) || return 1
 
 	echo -e "${YELLOW}Timezone:${NC} ${timezone}"
 	if [[ -n "$traffic_file" && -f "$traffic_file" ]]; then
@@ -4184,9 +4238,9 @@ show_xray_quota_status() {
 	fi
 
 	local -A closed_cycles=()
-	local metadata kind closed_email closed_uuid closed_start closed_end closed_usage resume_flag
+	local metadata kind closed_uuid closed_start closed_end closed_usage
 	metadata=$(get_quota_accounting_metadata) || return 1
-	while IFS='|' read -r kind closed_email closed_uuid closed_start closed_end closed_usage resume_flag; do
+	while IFS='|' read -r kind _ closed_uuid closed_start closed_end closed_usage _; do
 		if [[ "$kind" == '# quota-closed' && -n "$closed_uuid" ]]; then
 			closed_cycles["$closed_uuid"]="$closed_start|$closed_end|$closed_usage"
 		fi
@@ -4282,7 +4336,7 @@ select_quota_user() {
 	echo "$selected" | cut -d'|' -f1
 }
 
-reset_xray_user_usage() {
+reset_proxy_user_usage() {
 	read -p "Do you want to reset usage for ALL users? [y/N]: " reset_all || return 1
 	local target_email=""
 
@@ -4292,10 +4346,10 @@ reset_xray_user_usage() {
 		target_email=$(select_quota_user) || return 0
 	fi
 
-	with_proxy_quota_lock _reset_xray_user_usage "$target_email"
+	with_proxy_quota_lock _reset_proxy_user_usage "$target_email"
 }
 
-prompt_xray_quota_resume() {
+prompt_quota_resume() {
 	local selected_email=$1 result_var=$2 allowed_limit=$3 prompt=$4
 	local record reply decision=0
 	if [[ "$selected_email" == "ALL" ]]; then
@@ -4314,13 +4368,13 @@ prompt_xray_quota_resume() {
 	printf -v "$result_var" '%s' "$decision"
 }
 
-_reset_xray_user_usage() {
+_reset_proxy_user_usage() {
 	local target_email=$1
 	[[ -f "${quota_data_dir:-xray}/user_limits.db" ]] || return 1
 
 	local resume_requested
-	prompt_xray_quota_resume "$target_email" resume_requested 0 "User is suspended. Re-enable now? [Y/n]: " || return 1
-	refresh_xray_quota_accounting strict || return 1
+	prompt_quota_resume "$target_email" resume_requested 0 "User is suspended. Re-enable now? [Y/n]: " || return 1
+	refresh_proxy_quota_accounting strict || return 1
 
 	local db_records
 	db_records=$(get_quota_db_records) || return 1
@@ -4354,7 +4408,7 @@ _reset_xray_user_usage() {
 	echo -e "${GREEN}Usage reset.${NC}"
 }
 
-change_xray_user_limit() {
+change_proxy_user_limit() {
 	local target_email
 	target_email=$(select_quota_user) || return 0
 
@@ -4365,15 +4419,15 @@ change_xray_user_limit() {
 		return 1
 	fi
 
-	with_proxy_quota_lock _change_xray_user_limit "$target_email" "$new_limit_gb"
+	with_proxy_quota_lock _change_proxy_user_limit "$target_email" "$new_limit_gb"
 }
 
-_change_xray_user_limit() {
+_change_proxy_user_limit() {
 	local target_email=$1 new_limit_gb=$2
 	[[ -f "${quota_data_dir:-xray}/user_limits.db" ]] || return 1
 	local resume_requested
-	prompt_xray_quota_resume "$target_email" resume_requested "$new_limit_gb" "New limit allows usage. Re-enable now? [Y/n]: " || return 1
-	checkpoint_xray_quota_usage
+	prompt_quota_resume "$target_email" resume_requested "$new_limit_gb" "New limit allows usage. Re-enable now? [Y/n]: " || return 1
+	checkpoint_proxy_quota_usage strict || return 1
 
 	local db_records
 	db_records=$(get_quota_db_records) || return 1
@@ -4411,7 +4465,7 @@ _change_xray_user_limit() {
 	echo -e "${GREEN}Updated monthly limit to ${new_limit_gb} GB.${NC}"
 }
 
-change_xray_user_billing_cycle() {
+change_proxy_user_billing_cycle() {
 	read -p "Do you want to change the billing cycle for ALL users? [y/N]: " change_all || return 1
 	local target_email=""
 
@@ -4440,7 +4494,7 @@ change_xray_user_billing_cycle() {
 			return 1
 		fi
 		if [[ "${quota_data_dir:-xray}" == hysteria/config ]]; then
-			timezone=$(read_xray_quota_timezone) || return 1
+			timezone=$(read_proxy_quota_timezone) || return 1
 			reset_time=$(prompt_quota_reset_time "$timezone") || return 1
 		fi
 	elif [[ "$cycle_choice" != "1" ]]; then
@@ -4448,24 +4502,24 @@ change_xray_user_billing_cycle() {
 	fi
 
 	read -p "Do you also want to wipe their current traffic usage back to 0 GB? [y/N]: " reset_usage || return 1
-	with_proxy_quota_lock _change_xray_user_billing_cycle "$target_email" "$clean_day" "$reset_usage" "$reset_time"
+	with_proxy_quota_lock _change_proxy_user_billing_cycle "$target_email" "$clean_day" "$reset_usage" "$reset_time"
 }
 
-_change_xray_user_billing_cycle() {
+_change_proxy_user_billing_cycle() {
 	local target_email=$1 clean_day=$2 reset_usage=$3 reset_time=${4:-00:00}
 	[[ -f "${quota_data_dir:-xray}/user_limits.db" ]] || return 1
 
 	local resume_requested=0
 	if [[ "$reset_usage" == [yY] ]]; then
-		prompt_xray_quota_resume "$target_email" resume_requested 0 "User is suspended. Re-enable now? [Y/n]: " || return 1
-		refresh_xray_quota_accounting strict || return 1
+		prompt_quota_resume "$target_email" resume_requested 0 "User is suspended. Re-enable now? [Y/n]: " || return 1
+		refresh_proxy_quota_accounting strict || return 1
 	else
-		checkpoint_xray_quota_usage
+		checkpoint_proxy_quota_usage
 	fi
 
 	local now_epoch timezone new_anchor_epoch
 	now_epoch=$(date +%s) || return 1
-	timezone=$(read_xray_quota_timezone) || return 1
+	timezone=$(read_proxy_quota_timezone) || return 1
 	new_anchor_epoch=$now_epoch
 	if [[ -n "$clean_day" ]]; then
 		new_anchor_epoch=$(quota_wall_time_epoch "2000-01-$(printf "%02d" "$clean_day") ${reset_time}:00" "$timezone") || return 1
@@ -4535,7 +4589,7 @@ run_proxy_quota_action() {
 	"$action"
 }
 
-manage_xray_quotas() {
+manage_proxy_quotas() {
 	local quota_choice
 	while true; do
 		echo ""
@@ -4559,22 +4613,22 @@ manage_xray_quotas() {
 			check_and_apply_proxy_quotas || true
 			;;
 		3)
-			run_proxy_quota_action reset_xray_user_usage || true
+			run_proxy_quota_action reset_proxy_user_usage || true
 			;;
 		4)
-			run_proxy_quota_action change_xray_user_limit || true
+			run_proxy_quota_action change_proxy_user_limit || true
 			;;
 		5)
-			run_proxy_quota_action change_xray_user_billing_cycle || true
+			run_proxy_quota_action change_proxy_user_billing_cycle || true
 			;;
 		6)
-			configure_xray_quota_auto_check || true
+			configure_quota_scheduler || true
 			;;
 		7)
-			show_xray_quota_auto_check_status || true
+			show_quota_scheduler_status || true
 			;;
 		8)
-			run_proxy_quota_action change_xray_quota_timezone || true
+			run_proxy_quota_action change_proxy_quota_timezone || true
 			;;
 		0)
 			break
@@ -4691,7 +4745,7 @@ quota_directories_visible() {
 	done
 }
 
-prepare_scheduled_quota_check() {
+prepare_quota_runtime() {
 	SUDO=""
 	XRAY_QUOTA_SCHEDULED=1
 	cd -P -- "$1" || return 1
@@ -4706,6 +4760,10 @@ prepare_scheduled_quota_check() {
 		export XDG_RUNTIME_DIR="/run/user/$EUID"
 		export DOCKER_HOST="unix:///run/user/$EUID/docker.sock"
 	fi
+}
+
+prepare_scheduled_quota_check() {
+	prepare_quota_runtime "$1" || return 1
 	quota_directories_visible "$PWD" || return 1
 	local found=0 failed=0
 	if [[ -f xray/user_limits.db ]]; then
@@ -4794,7 +4852,6 @@ Type=simple
 User=$account
 Environment=PATH=$XRAY_QUOTA_JOB_PATH
 WorkingDirectory=$directory
-ExecStartPre=/bin/bash $XRAY_QUOTA_RUNNER --quota-scheduler-probe
 ExecStart=/bin/bash $XRAY_QUOTA_RUNNER --quota-scheduled-daemon $interval
 Restart=always
 RestartSec=5s
@@ -4807,7 +4864,7 @@ EOL
 
 render_quota_cron_job() {
 	local schedule=$1 account=${2:-}
-	printf '%s %sPATH=%s /bin/bash %s --quota-scheduled-cron >> /dev/null 2>&1 %s\n' \
+	printf '%s %sPATH=%s /bin/bash %s --quota-scheduled-cron >/dev/null %s\n' \
 		"$schedule" "${account:+$account }" "$XRAY_QUOTA_JOB_PATH" "$XRAY_QUOTA_RUNNER" "$XRAY_QUOTA_CRON_MARKER"
 }
 
@@ -4847,10 +4904,10 @@ restore_quota_scheduler_file() {
 quota_scheduler_probe_as() {
 	local account=$1 deployment=$2
 	if [[ "$account" == "$(id -un)" ]]; then
-		(cd -- "$deployment" && env PATH="$XRAY_QUOTA_JOB_PATH" /bin/bash "$XRAY_QUOTA_RUNNER" --quota-scheduler-probe)
+		(cd -- "$deployment" && env PATH="$XRAY_QUOTA_JOB_PATH" /bin/bash "$XRAY_QUOTA_RUNNER" --quota-scheduler-probe setup)
 	else
 		$SUDO runuser -u "$account" -- env PATH="$XRAY_QUOTA_JOB_PATH" /bin/bash -c \
-			'cd -- "$1" && exec /bin/bash "$2" --quota-scheduler-probe' \
+			'cd -- "$1" && exec /bin/bash "$2" --quota-scheduler-probe setup' \
 			proxy-sh "$deployment" "$XRAY_QUOTA_RUNNER"
 	fi
 }
@@ -5053,7 +5110,7 @@ quota_daemon_sleep_seconds() {
 	' "${databases[@]}"
 }
 
-run_xray_quota_daemon() {
+run_proxy_quota_daemon() {
 	local interval="${1:-60}"
 	if ! interval=$(parse_decimal_range "$interval" 1 9223372036854775807); then
 		interval=60
@@ -5082,7 +5139,9 @@ run_xray_quota_daemon() {
 			exec /bin/bash "$script_path" --quota-daemon "$interval" "$PWD"
 		fi
 
-		check_and_apply_proxy_quotas quiet || true
+		if ! check_and_apply_proxy_quotas quiet; then
+			echo "$(date -Is) One or more scheduled quota checks failed." >&2
+		fi
 
 		local sleep_seconds=$interval
 		sleep_seconds=$(quota_daemon_sleep_seconds "$interval" "$(date +%s)") || sleep_seconds=$interval
@@ -5091,9 +5150,9 @@ run_xray_quota_daemon() {
 	done
 }
 
-change_xray_quota_timezone() {
+change_proxy_quota_timezone() {
 	local current_tz
-	current_tz=$(read_xray_quota_timezone) || return 1
+	current_tz=$(read_proxy_quota_timezone) || return 1
 	echo ""
 	echo -e "Current quota billing timezone: ${GREEN}${current_tz}${NC}"
 
@@ -5105,13 +5164,13 @@ change_xray_quota_timezone() {
 		return 0
 	fi
 
-	with_proxy_quota_lock _change_xray_quota_timezone "$new_tz"
+	with_proxy_quota_lock _change_proxy_quota_timezone "$new_tz"
 }
 
-_change_xray_quota_timezone() {
+_change_proxy_quota_timezone() {
 	local new_tz=$1
 	local conf_file="${quota_data_dir:-xray}/user_limits.conf"
-	checkpoint_xray_quota_usage
+	checkpoint_proxy_quota_usage
 	local db_records db_lines="" now_epoch cycle_bounds
 	local email uuid limit_gb anchor_epoch cycle_start cycle_end cycle_usage last_total status
 	db_records=$(get_quota_db_records) || return 1
@@ -5425,14 +5484,14 @@ prompt_install_quota_scheduler() {
 	while true; do
 		read -r -p "Configure automatic quota checks now? [Y/n]: " answer || return 0
 		case ${answer:-y} in
-		y|Y) configure_xray_quota_auto_check; return ;;
+		y|Y) configure_quota_scheduler; return ;;
 		n|N) return 0 ;;
 		*) echo "Choose y or n." ;;
 		esac
 	done
 }
 
-configure_xray_quota_auto_check() {
+configure_quota_scheduler() {
 	local choice method=cron existing="" schedule="" interval deployment
 	if systemd_available; then
 		echo "1) Systemd daemon"
@@ -5509,7 +5568,7 @@ configure_xray_quota_auto_check() {
 	fi
 }
 
-show_xray_quota_auto_check_status() {
+show_quota_scheduler_status() {
 	local service='unknown|0' schedules="" count=0 interval schedule
 	local cron_scope="" cron_account="" cron_deployment="" personal daemon="stopped"
 	echo 'Automatic proxy quota check status'
@@ -5594,14 +5653,15 @@ save_hysteria_user_change() (
 	local action=$1 username=$2 limit=${3:-0}
 	local auth="hysteria/config/auth-users" db="hysteria/config/user_limits.db"
 	local links="hysteria/hysteria_links.txt" endpoint_file="hysteria/link-endpoint"
-	local work endpoint="" records metadata path password now timezone bounds link index link_source=/dev/null
-	local committed=0
+	local work endpoint="" records metadata path password now timezone bounds link link_source=/dev/null
+	local committed=0 running=""
 	local -a files applied=()
 	hysteria_user_files_available || return 1
 	umask 077
 	work=$(mktemp -d hysteria/.users.XXXXXX) || return 1
 	trap '
 		if [[ "$committed" -eq 0 ]]; then
+			local index
 			for ((index = ${#applied[@]} - 1; index >= 0; index--)); do
 				path=${applied[index]}
 				if [[ -f "$work/old/${path##*/}" ]]; then
@@ -5637,7 +5697,8 @@ save_hysteria_user_change() (
 			echo "Hysteria 2 user $username is no longer present." >&2
 			return 1
 		fi
-		checkpoint_xray_quota_usage
+		running=$($SUDO docker ps -q --filter 'name=^/hysteria$') || return 1
+		if [[ -n "$running" ]]; then checkpoint_proxy_quota_usage strict || return 1; fi
 	fi
 	records=$(get_quota_db_records) || return 1
 	metadata=$(get_quota_accounting_metadata) || return 1
@@ -5653,7 +5714,7 @@ save_hysteria_user_change() (
 		done
 		password=$(openssl rand -hex 32) || return 1
 		now=$(date +%s) || return 1
-		timezone=$(read_xray_quota_timezone) || return 1
+		timezone=$(read_proxy_quota_timezone) || return 1
 		bounds=$(calculate_cycle_bounds "$now" "$now" "$timezone") || return 1
 		records+="${records:+$'\n'}$username|$username|$limit|$now|${bounds%%|*}|${bounds##*|}|0|0|active"
 		link="hysteria2://$username:$password@$endpoint#Hysteria%202-$username"
@@ -5682,21 +5743,19 @@ save_hysteria_user_change() (
 			return 1
 		fi
 	done
+	if [[ "$action" == remove && -n "$running" ]]; then
+		local users
+		users=$(jq -cn --arg username "$username" '[$username]') || return 1
+		if ! disconnect_hysteria_users "$users"; then
+			echo "Could not verify session disconnection. Restoring the previous Hysteria 2 user files." >&2
+			return 1
+		fi
+	fi
 	committed=1
-
 	if [[ "$action" == add ]]; then
 		printf 'Added Hysteria 2 user %s\n\n%s\n' "$username" "$link"
 	else
-		local running users
 		echo "Removed Hysteria 2 user $username."
-		running=$($SUDO docker ps -q --filter 'name=^/hysteria$') || return 1
-		if [[ -n "$running" ]]; then
-			users=$(jq -cn --arg username "$username" '[$username]') || return 1
-			if ! disconnect_hysteria_users "$users"; then
-				echo "Could not verify that existing sessions ended. Restart Hysteria 2 to disconnect them." >&2
-				return 1
-			fi
-		fi
 	fi
 )
 
@@ -5738,9 +5797,9 @@ add_xray_user() {
 		return 1
 	fi
 
-	local user_id
+	local user_id set_limit
 	while true; do
-		user_id="u$(openssl rand -hex 8)"
+		user_id="u$(openssl rand -hex 8)" || return 1
 		if ! grep -q "^${user_id}|" "$db_file"; then
 			break
 		fi
@@ -5762,82 +5821,69 @@ add_xray_user() {
 		done
 	fi
 
-	local timezone now_epoch
-	timezone=$(read_xray_quota_timezone) || return 1
-	now_epoch=$(date +%s)
-	local cycle_bounds
-	cycle_bounds=$(calculate_cycle_bounds "$now_epoch" "$now_epoch" "$timezone") || return 1
-	local cycle_start="${cycle_bounds%%|*}"
-	local cycle_end="${cycle_bounds##*|}"
-
-	apply_add_user() {
-		checkpoint_xray_quota_usage
-		local existing_db
-		existing_db=$(get_quota_db_records) || return 1
-		existing_db+="${existing_db:+$'\n'}${user_id}|${uuid}|${user_limit_gb}|${now_epoch}|${cycle_start}|${cycle_end}|0|0|active"
-		apply_xray_quota_client_update "$existing_db"
-	}
-	if ! with_xray_quota_lock apply_add_user; then
-		return 1
-	fi
-
-	local server_addr remarks sni_domain xhttp_path private_key public_key=""
-	echo -e "${GREEN}Added Xray user: ${user_id} (UUID: ${uuid})${NC}"
-	server_addr=$(prompt_optional_link_address)
+	local server_addr remarks=""
+	server_addr=$(prompt_optional_link_address) || return 1
 	if [[ -n "$server_addr" ]]; then
-		if ensure_jq; then
-			read -p "Enter remarks prefix [Default: xray]: " remarks || return 1
-			remarks=${remarks:-xray}
-
-			sni_domain=$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.realitySettings.serverNames[0] // empty' "$config_file" | head -n1)
-			xhttp_path=$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.xhttpSettings.path // empty' "$config_file" | head -n1)
-			xhttp_path=${xhttp_path#/}
-			private_key=$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.realitySettings.privateKey // empty' "$config_file" | head -n1)
-
-			local server_shortids=()
-			while IFS= read -r sid; do
-				[[ -n "$sid" ]] && server_shortids+=("$sid")
-			done < <(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.realitySettings.shortIds[] // empty' "$config_file" 2>/dev/null || true)
-
-			if [[ ${#server_shortids[@]} -eq 0 ]]; then
-				server_shortids+=("")
-			fi
-
-			if [[ -n "$private_key" ]]; then
-				local derived
-				if $SUDO docker ps -q -f name="^/xray_server$" | grep -q .; then
-					derived=$($SUDO docker exec xray_server xray x25519 -i "$private_key")
-				else
-					derived=$($SUDO docker run --rm "$XRAY_DOCKER_IMAGE" x25519 -i "$private_key")
-				fi
-				public_key=$(echo "$derived" | awk -F': *' 'tolower($0) ~ /(public[[:space:]]*key|password)/ {gsub(/\r/, "", $2); print $2; exit}')
-			fi
-
-			if [[ -n "$sni_domain" ]] && [[ -n "$xhttp_path" ]] && [[ ${#server_shortids[@]} -gt 0 ]] && [[ -n "$public_key" ]]; then
-				local server_uri_host sni_url public_key_url xhttp_path_url fragment_url
-				server_uri_host=$(format_uri_host "$server_addr")
-				sni_url=$(url_encode_component "$sni_domain")
-				public_key_url=$(url_encode_component "$public_key")
-				xhttp_path_url=$(url_encode_component "/$xhttp_path")
-				fragment_url=$(url_encode_component "${remarks}-${user_id}")
-
-				echo -e "\n${GREEN}New user link(s):${NC}"
-				for shortid in "${server_shortids[@]}"; do
-					local link
-					link="vless://${uuid}@${server_uri_host}:443?security=reality&sni=${sni_url}&fp=chrome&pbk=${public_key_url}&sid=${shortid}&type=xhttp&path=${xhttp_path_url}#${fragment_url}"
-					echo "$link"
-					(
-						umask 077
-						printf '\n%s\n' "$link" >>xray/vless_links.txt
-					) || return 1
-				done
-			else
-				echo -e "${YELLOW}Added user, but could not generate a link automatically from current config.${NC}"
-			fi
-		else
-			echo -e "${YELLOW}Added user, but 'jq' is unavailable so a link could not be generated automatically.${NC}"
-		fi
+		read -r -p "Enter remarks prefix [Default: xray]: " remarks || return 1
 	fi
+	with_xray_quota_lock save_new_xray_user "$user_id" "$uuid" "$user_limit_gb" "$server_addr" "${remarks:-xray}"
+}
+
+checkpoint_running_xray() {
+	local running
+	running=$($SUDO docker ps -q -f 'name=^/xray_server$') || return 1
+	[[ -n "$running" ]] || return 0
+	checkpoint_proxy_quota_usage strict
+}
+
+save_new_xray_user() {
+	local user_id=$1 uuid=$2 limit=$3 address=$4 remarks=$5
+	local timezone now bounds records metadata links=""
+	timezone=$(read_proxy_quota_timezone) || return 1
+	now=$(date +%s) || return 1
+	bounds=$(calculate_cycle_bounds "$now" "$now" "$timezone") || return 1
+	if [[ -n "$address" ]]; then
+		links=$(new_xray_user_links "$uuid" "$address" "$remarks-$user_id") || links=""
+	fi
+	checkpoint_running_xray || return 1
+	records=$(get_quota_db_records) || return 1
+	metadata=$(get_quota_accounting_metadata) || return 1
+	records+="${records:+$'\n'}$user_id|$uuid|$limit|$now|${bounds%%|*}|${bounds##*|}|0|0|active"
+	apply_xray_quota_client_update "$records" "$metadata" add "$links" || return 1
+	echo -e "${GREEN}Added Xray user: ${user_id} (UUID: ${uuid})${NC}"
+	if [[ -n "$links" ]]; then
+		printf 'New user link(s):\n%s\n' "$links"
+	elif [[ -n "$address" ]]; then
+		echo "Added user, but could not generate a link automatically from current config." >&2
+	fi
+}
+
+new_xray_user_links() {
+	local uuid=$1 address=$2 label=$3 settings private_key derived public_key running image
+	local host sni path fragment shortid
+	settings=$(jq -ce 'first(.inbounds[] | select(.protocol=="vless" and .streamSettings.realitySettings != null) | .streamSettings)' xray/server.jsonc) || return 1
+	private_key=$(jq -er '.realitySettings.privateKey | select(length > 0)' <<<"$settings") || return 1
+	sni=$(jq -er '.realitySettings.serverNames[0] | select(length > 0)' <<<"$settings") || return 1
+	path=$(jq -er '.xhttpSettings.path | select(length > 0)' <<<"$settings") || return 1
+	running=$($SUDO docker ps -q -f 'name=^/xray_server$') || return 1
+	if [[ -n "$running" ]]; then
+		derived=$($SUDO docker exec xray_server xray x25519 -i "$private_key") || return 1
+	else
+		image=$($SUDO docker inspect --type container -f '{{.Image}}' xray_server 2>/dev/null) ||
+			image=$(compose_service_image xray xray/docker-compose.yml) || return 1
+		[[ -n "$image" && "$image" != -* ]] || return 1
+		derived=$($SUDO docker run --rm "$image" x25519 -i "$private_key") || return 1
+	fi
+	public_key=$(awk -F': *' 'tolower($1) ~ /public[[:space:]]*key|password/ {gsub(/\r/,"",$2); print $2; exit}' <<<"$derived")
+	[[ -n "$public_key" ]] || return 1
+	host=$(format_uri_host "$address")
+	sni=$(url_encode_component "$sni")
+	path=$(url_encode_component "/${path#/}")
+	fragment=$(url_encode_component "$label")
+	public_key=$(url_encode_component "$public_key")
+	while IFS= read -r shortid; do
+		echo "vless://$uuid@$host:443?security=reality&sni=$sni&fp=chrome&pbk=$public_key&sid=$shortid&type=xhttp&path=$path#$fragment"
+	done < <(jq -r '.realitySettings.shortIds | if length > 0 then .[] else "" end' <<<"$settings")
 }
 
 remove_xray_user() {
@@ -5850,105 +5896,95 @@ remove_xray_user() {
 
 	local target_email
 	target_email=$(select_quota_user) || return 0
-	local target_uuid
-	apply_remove_user() {
-		checkpoint_xray_quota_usage
-		local records filtered_db filtered_metadata
-		records=$(get_quota_db_records) || return 1
-		target_uuid=$(awk -F'|' -v email="$target_email" '$1 == email { print $2; exit }' <<<"$records") || return 1
-		[[ -n "$target_uuid" ]] || return 1
-		filtered_db=$(awk -F'|' -v uuid="$target_uuid" 'NF && $2 != uuid' <<<"$records") || return 1
-		filtered_metadata=$(get_quota_accounting_metadata | awk -F'|' -v uuid="$target_uuid" '$1 != "# quota-closed" || $3 != uuid') || return 1
-		apply_xray_quota_client_update "$filtered_db" "$filtered_metadata"
-	}
-	if ! with_xray_quota_lock apply_remove_user; then
-		return 1
-	fi
+	with_xray_quota_lock save_removed_xray_user "$target_email"
+}
 
-	if ! remove_saved_user_links "xray/vless_links.txt" "vless://${target_uuid}@"; then
-		echo -e "${YELLOW}Removed the Xray user, but could not update the saved links.${NC}" >&2
-		return 1
-	fi
-
+save_removed_xray_user() {
+	local target_email=$1 target_uuid records filtered_db filtered_metadata
+	checkpoint_running_xray || return 1
+	records=$(get_quota_db_records) || return 1
+	target_uuid=$(awk -F'|' -v email="$target_email" '$1 == email { print $2; exit }' <<<"$records") || return 1
+	[[ -n "$target_uuid" ]] || return 1
+	filtered_db=$(awk -F'|' -v uuid="$target_uuid" 'NF && $2 != uuid' <<<"$records") || return 1
+	filtered_metadata=$(get_quota_accounting_metadata | awk -F'|' -v uuid="$target_uuid" '$1 != "# quota-closed" || $3 != uuid') || return 1
+	apply_xray_quota_client_update "$filtered_db" "$filtered_metadata" remove "vless://${target_uuid}@" || return 1
 	echo -e "${GREEN}Removed Xray user: ${target_email}${NC}"
 }
 
-apply_shadowsocks_config() {
-	local config=$1 candidate=$2 backup
-	make_temp_file backup || return 1
-	cp -p "$config" "$backup" || return 1
-	apply_preserved_file_metadata "$config" "$candidate"
-	mv "$candidate" "$config" || return 1
-
-	if ! reload_shadowsocks_container; then
-		if cp -p "$backup" "$config" && reload_shadowsocks_container; then
-			echo -e "${YELLOW}Previous Shadowsocks configuration restored.${NC}" >&2
-		else
-			echo -e "${RED}Could not restore the previous running Shadowsocks configuration.${NC}" >&2
-		fi
-		rm -f "$backup"
-		return 1
-	fi
-
-	rm -f "$backup"
-}
-
 add_shadowsocks_user() {
-	local ss_config="shadowsocks/server.json"
-
-	if [[ ! -f "$ss_config" ]]; then
-		echo -e "${RED}Shadowsocks config not found. Install Shadowsocks first.${NC}"
-		return 1
+	[[ -f shadowsocks/server.json ]] || { echo "Shadowsocks config not found." >&2; return 1; }
+	ensure_jq || return 1
+	local address remarks=""
+	address=$(prompt_optional_link_address) || return 1
+	if [[ -n "$address" ]]; then
+		read -r -p "Enter remarks prefix [Default: shadowsocks_rust]: " remarks || return 1
 	fi
-
-	if ! ensure_jq; then
-		echo -e "${RED}Cannot manage Shadowsocks users without 'jq'.${NC}"
-		return 1
-	fi
-
-	local user_name
-	while true; do
-		user_name="u$(openssl rand -hex 6)"
-		if ! jq -e --arg n "$user_name" '.users[] | select(.name == $n)' "$ss_config" >/dev/null 2>&1; then
-			break
-		fi
-	done
-
-	local user_psk
-	user_psk=$(openssl rand -base64 32) || return 1
-
-	local tmp_ss
-	make_temp_file tmp_ss "$PWD/shadowsocks/.server.json.XXXXXX" || return 1
-	if ! jq -e --arg n "$user_name" --arg p "$user_psk" '.users += [{"name": $n, "password": $p}]' "$ss_config" >"$tmp_ss"; then
-		rm -f "$tmp_ss"
-		return 1
-	fi
-	apply_shadowsocks_config "$ss_config" "$tmp_ss" || return 1
-
-	local server_psk method ss_port server_addr remarks password base64 link
-	server_psk=$(jq -r '.password' "$ss_config")
-	method=$(jq -r '.method' "$ss_config")
-	ss_port=$(jq -r '.server_port' "$ss_config")
-
-	echo -e "${GREEN}Added Shadowsocks user: ${user_name}${NC}"
-	server_addr=$(prompt_optional_link_address)
-	if [[ -n "$server_addr" ]]; then
-		read -p "Enter remarks prefix [Default: shadowsocks_rust]: " remarks || return 1
-		remarks=${remarks:-shadowsocks_rust}
-		local server_uri_host fragment_url
-		server_uri_host=$(format_uri_host "$server_addr")
-		fragment_url=$(url_encode_component "${remarks}-${user_name}")
-		password="${server_psk}:${user_psk}"
-		base64=$(base64url_encode "${method}:${password}")
-		link="ss://${base64}@${server_uri_host}:${ss_port}#${fragment_url}"
-		echo -e "\n${GREEN}New SS user link:${NC}"
-		echo "$link"
-		(
-			umask 077
-			printf '%s\n' "$link" >>shadowsocks/ss_links.txt
-		) || return 1
-	fi
+	with_shadowsocks_lock save_shadowsocks_user_change add "$address" "${remarks:-shadowsocks_rust}"
 }
+
+save_shadowsocks_user_change() (
+	local action=$1 config=shadowsocks/server.json links=shadowsocks/ss_links.txt
+	local work name password server_psk method port credential value="" replaced=0 reload_mode=normal
+	umask 077
+	work=$(mktemp -d shadowsocks/.users.XXXXXX) || return 1
+	trap '
+		if [[ $replaced == 1 ]]; then
+			if ! mv -fT -- "$work/original" "$config" || ! reload_shadowsocks_container "$reload_mode"; then
+				echo "Could not verify Shadowsocks rollback. Check $config and $work." >&2
+				exit 1
+			fi
+			echo "Previous Shadowsocks configuration restored." >&2
+		fi
+		rm -rf -- "$work"
+	' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	cp -p -- "$config" "$work/original" || return 1
+	server_psk=$(jq -er '.password' "$work/original") || return 1
+	method=$(jq -er '.method' "$work/original") || return 1
+	if [[ "$action" == add ]]; then
+		local address=$2 remarks=$3
+		name="u$(openssl rand -hex 6)" || return 1
+		password=$(openssl rand -base64 32) || return 1
+		jq -e --arg n "$name" --rawfile p /dev/stdin '
+			select(all(.users[]; .name != $n)) | .users += [{name:$n,password:($p | rtrimstr("\n"))}]
+		' "$work/original" <<<"$password" >"$work/next" || return 1
+		if [[ -n "$address" ]]; then
+			port=$(jq -er '.server_port' "$work/original") || return 1
+			credential=$(base64url_encode "$method:$server_psk:$password") || return 1
+			value="ss://$credential@$(format_uri_host "$address"):$port#$(url_encode_component "$remarks-$name")"
+		fi
+	else
+		local idx=$2 selected=$3 count=$4 current
+		# Never apply an index from a stale selection to a different account.
+		current=$(jq -c --argjson idx "$idx" --argjson count "$count" '
+			select((.users | length) == $count) | .users[$idx]
+		' "$work/original") || return 1
+		if [[ "$current" != "$selected" ]]; then
+			echo "Shadowsocks users changed. Select the user again." >&2
+			return 1
+		fi
+		jq -e --argjson idx "$idx" 'del(.users[$idx])' "$work/original" >"$work/next" || return 1
+		name=$(jq -er '.name' <<<"$selected") || return 1
+		password=$(jq -er '.password' <<<"$selected") || return 1
+		credential=$(base64url_encode "$method:$server_psk:$password") || return 1
+		value="ss://$credential@"
+	fi
+	stage_user_links "$links" "$work/links" "$action" "$value" || return 1
+	apply_preserved_file_metadata "$config" "$work/next"
+	cmp -s "$config" "$work/original" || return 1
+	replaced=1
+	mv -fT -- "$work/next" "$config" || return 1
+	reload_shadowsocks_container normal reload_mode || return 1
+	if [[ -f "$work/links" ]]; then mv -fT -- "$work/links" "$links" || return 1; fi
+	replaced=0
+	if [[ "$action" == add ]]; then
+		echo "Added Shadowsocks user: $name"
+		if [[ -n "$value" ]]; then printf 'New SS user link:\n%s\n' "$value"; fi
+	else
+		echo "Removed Shadowsocks user: $name"
+	fi
+)
 
 remove_shadowsocks_user() {
 	local ss_config="shadowsocks/server.json"
@@ -5982,25 +6018,12 @@ remove_shadowsocks_user() {
 		return 1
 	fi
 
-	local target_user target_password server_psk method credential tmp_ss
-	target_user=$(jq -r '.name' <<<"${users[$((sel - 1))]}") || return 1
-	target_password=$(jq -r '.password' <<<"${users[$((sel - 1))]}") || return 1
-	server_psk=$(jq -r '.password' "$ss_config") || return 1
-	method=$(jq -r '.method' "$ss_config") || return 1
-	credential=$(base64url_encode "${method}:${server_psk}:${target_password}") || return 1
-
-	make_temp_file tmp_ss "$PWD/shadowsocks/.server.json.XXXXXX" || return 1
-	if ! jq -e --argjson idx "$((sel - 1))" 'del(.users[$idx])' "$ss_config" >"$tmp_ss"; then
-		rm -f "$tmp_ss"
-		return 1
+	if [[ ${#users[@]} == 1 ]]; then
+		local confirm
+		read -r -p "Remove the last Shadowsocks user? [y/N]: " confirm || return 1
+		[[ "$confirm" == [yY] ]] || return 0
 	fi
-	apply_shadowsocks_config "$ss_config" "$tmp_ss" || return 1
-
-	if ! remove_saved_user_links "shadowsocks/ss_links.txt" "ss://${credential}@"; then
-		echo -e "${YELLOW}Removed the Shadowsocks user, but could not update the saved links.${NC}" >&2
-		return 1
-	fi
-	echo -e "${GREEN}Removed Shadowsocks user: ${target_user}${NC}"
+	with_shadowsocks_lock save_shadowsocks_user_change remove "$((sel - 1))" "${users[sel-1]}" "${#users[@]}"
 }
 
 manage_proxy_users() {
@@ -6046,20 +6069,28 @@ manage_proxy_users() {
 	done
 }
 
-remove_saved_user_links() {
-	local path=$1 prefix=$2 filtered
-	[[ -f "$path" ]] || return 0
-
-	make_temp_file filtered "$PWD/${path%/*}/.links.XXXXXX" || return 1
-	if ! awk -v prefix="$prefix" 'index($0, prefix) != 1' "$path" >"$filtered"; then
-		rm -f "$filtered"
+# Build the new link file privately. The caller publishes it last, while
+# rollback of the config and database is still possible.
+stage_user_links() {
+	local path=$1 staged=$2 action=$3 value=$4
+	[[ -n "$action" && -n "$value" ]] || return 0
+	if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+		echo "Expected a regular link file at $path." >&2
 		return 1
 	fi
-	apply_preserved_file_metadata "$path" "$filtered"
-	if ! mv "$filtered" "$path"; then
-		rm -f "$filtered"
-		return 1
-	fi
+	case "$action" in
+	add)
+		if [[ -f "$path" ]]; then awk '1' "$path" >"$staged" || return 1; fi
+		printf '%s\n' "$value" >>"$staged" || return 1
+		;;
+	remove)
+		[[ -f "$path" ]] || return 0
+		awk -v prefix="$value" 'index($0, prefix) != 1' "$path" >"$staged" || return 1
+		;;
+	*) return 1 ;;
+	esac
+	apply_preserved_file_metadata "$path" "$staged"
+	chmod 0600 "$staged"
 }
 
 # --- Display helpers ---
@@ -6215,13 +6246,19 @@ perform_script_update() {
 	exec bash "$script_path"
 }
 
+is_newer_script_version() {
+	local candidate=$1 current=$2
+	[[ "$candidate" =~ ^[0-9]+(\.[0-9]+)+$ && "$candidate" != "$current" ]] &&
+		[[ $(printf '%s\n' "$current" "$candidate" | LC_ALL=C sort -V | tail -n 1) == "$candidate" ]]
+}
+
 auto_check_script_update() {
 	local latest_version revision
 	revision=$(latest_signed_revision 2>/dev/null) || return 0
 	latest_version=$(fetch_latest_script_version "$revision") || return 0
 	[[ -n "$latest_version" ]] || return 0
 
-	if [[ "$SCRIPT_VERSION" != "$latest_version" ]]; then
+	if is_newer_script_version "$latest_version" "$SCRIPT_VERSION"; then
 		echo -e "${YELLOW}A new version of this script is available: $latest_version (current: $SCRIPT_VERSION).${NC}"
 		read -p "Do you want to update now? [Y/n]: " auto_update_confirm || return 1
 		if [[ "$auto_update_confirm" == "n" || "$auto_update_confirm" == "N" ]]; then
@@ -6240,8 +6277,8 @@ update_script() {
 		return 1
 	fi
 
-	if [[ "$SCRIPT_VERSION" == "$latest_version" ]]; then
-		echo -e "${GREEN}You are already using the latest version of the script.${NC}"
+	if ! is_newer_script_version "$latest_version" "$SCRIPT_VERSION"; then
+		echo -e "${GREEN}No newer signed version is available.${NC}"
 		return
 	fi
 
@@ -6379,7 +6416,7 @@ run_main_menu() {
 			if ! ensure_docker_compose; then
 				continue
 			fi
-			manage_xray_quotas || true
+			manage_proxy_quotas || true
 			;;
 		8)
 			if ! ensure_docker_compose; then
@@ -6429,19 +6466,28 @@ run_main_menu() {
 main() {
 	case "${1:-}" in
 	--quota-scheduler-probe)
-		prepare_scheduled_quota_check "$PWD"
+		# Older systemd units also use this flag for ExecStartPre.
+		if [[ ${2:-} == setup ]]; then
+			prepare_scheduled_quota_check "$PWD"
+		else
+			prepare_quota_runtime "$PWD"
+		fi
 		return
 		;;
 	--quota-scheduled-daemon)
-		prepare_scheduled_quota_check "$PWD" || return 1
-		run_xray_quota_daemon "${2:-60}"
+		prepare_quota_runtime "$PWD" || return 1
+		run_proxy_quota_daemon "${2:-60}"
 		return
 		;;
 	--quota-scheduled-cron)
+		# Older installed cron entries redirect stderr to /dev/null as well.
+		if command -v logger >/dev/null && [[ -S /dev/log ]]; then
+			exec 2> >(logger -t proxy-quota-check)
+		fi
 		local cron_scope cron_account cron_deployment
-		read_quota_cron_state || return 1
-		[[ "$(id -un)" == "$cron_account" ]] || return 1
-		prepare_scheduled_quota_check "$cron_deployment" || return 1
+		read_quota_cron_state || { echo "Invalid quota cron registration." >&2; return 1; }
+		[[ "$(id -un)" == "$cron_account" ]] || { echo "Incorrect quota cron account." >&2; return 1; }
+		prepare_quota_runtime "$cron_deployment" || return 1
 		check_and_apply_proxy_quotas quiet
 		return
 		;;
@@ -6492,12 +6538,12 @@ main() {
 		if [[ "$1" == --quota-check ]]; then
 			check_and_apply_proxy_quotas
 		else
-			run_xray_quota_daemon "$daemon_interval"
+			run_proxy_quota_daemon "$daemon_interval"
 		fi
 		return
 		;;
 	--quota-check-status)
-		show_xray_quota_auto_check_status
+		show_quota_scheduler_status
 		return
 		;;
 	esac

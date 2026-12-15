@@ -37,13 +37,13 @@ The installer verifies the release signature and checksum before requesting `sud
 
 ## Menu Options
 
-- **0) Update this script**: Checks for a new version on GitHub and updates itself.
+- **0) Update this script**: Offers an update only when the latest signed release is newer than the installed version.
 - **1) Environment Check**: Verifies the Linux distribution and installs Docker and Docker Compose if needed. Run this first if you are on a new server.
 - **2) Install Proxy Server**
   1. **Xray (VLESS-XHTTP-Reality)**. Generates user UUIDs and IDs, a shared server `shortId`, and optional monthly quotas. Validates the configuration before saving it and checks readiness before displaying the saved `vless://` links. For an existing installation or a failed startup, use **Restore deployment from existing config**.
   2. **Hysteria 2**. Deploys `tobyxdd/hysteria` with multi-user credentials and saves client links to `hysteria/hysteria_links.txt`. Supports self-signed or Let's Encrypt (ACME) certificates for domains and public IPs, optional ECH and obfuscation (Salamander or experimental Gecko), Brutal bandwidth limits, and default Mainland China GeoSite/GeoIP blocking (customizable in `hysteria/config/hysteria.yaml`).
   3. **Shadowsocks (ss-2022)**. Sets up a multi-user Shadowsocks 2022 server on the selected port and saves `ss://` links to `shadowsocks/ss_links.txt`.
-- **3) Update / Change version of existing container**. Update Xray, Hysteria 2, or Shadowsocks to the latest Docker image or select a version tag. Updating to latest releases any version lock. Xray validates the existing server configuration with the target image. Hysteria 2 saves current traffic usage before switching a running server to a different image. All three services report their running version after a successful update. If startup or readiness fails, the script restores the previous Compose file, exact image and container state. **Update Hysteria 2 geodata** refreshes the managed XTLS lists, saves current quota usage before restarting a running container, and restores the previous lists if startup fails.
+- **3) Update / Change version of existing container**. Update Xray, Hysteria 2, or Shadowsocks to the latest Docker image or select a version tag. Updating to latest releases any version lock. Xray validates the existing server configuration with the target image. Xray and Hysteria 2 save managed traffic counters before changing a running server’s image. If the checkpoint fails, the change is cancelled. All three services report their running version after a successful update. If startup or readiness fails, the script restores the previous Compose file, exact image and container state. **Update Hysteria 2 geodata** refreshes the managed XTLS lists, saves current quota usage before restarting a running container, and restores the previous lists if startup fails.
   - **Change Hysteria 2 bandwidth limits** edits the server’s per-client Brutal limits in Mbps. Press Enter to keep the current value for either direction. Server upload caps client download, and server download caps client upload. The script saves quota usage before restarting a running container and restores the previous config if startup fails.
 - **4) Change Xray Reality target domain**. The deployed Xray image probes the target and validates the new configuration. The script updates the Tunnel destination and saved VLESS links while preserving users and keys. If Xray is stopped, it stays stopped until you start it. If Xray is running, the script restarts it and rolls back the change if startup or readiness checks fail.
 - **5) Restore deployment from existing config**. Starts stopped containers or recreates missing containers from saved configuration. After startup, the script checks readiness before displaying saved links. Running containers are left alone.
@@ -55,7 +55,7 @@ The installer verifies the release signature and checksum before requesting `sud
   - Change one user's monthly limit
   - Change billing cycles for one or all users. Hysteria 2 accepts a reset day and local time in HH:MM format.
   - Configure automatic quota checks via the systemd daemon or cron (1/2/5-minute intervals)
-  - A shared scheduler requires both proxy directories to have the same owner and checks access to each configured proxy.
+  - A shared scheduler requires both proxy directories to have the same owner and checks access to each configured proxy during setup. Scheduled runs check each proxy independently so a failure in one does not prevent checks on the other.
   - Use `proxy.sh --quota-check-status` to see the schedule. If access is limited, use `sudo proxy.sh --quota-check-status` for a complete report.
   - Change quota billing timezone
 - **8) Manage users (Add/Remove for Xray / Shadowsocks / Hysteria 2)**
@@ -63,7 +63,7 @@ The installer verifies the release signature and checksum before requesting `sud
   - Add Xray users without recreating existing users
   - Remove specific Xray users without affecting others
   - Add Shadowsocks users without recreating existing users
-  - Remove a selected Shadowsocks user without affecting others
+  - Remove a selected Shadowsocks user. The script rechecks the selection and asks for confirmation before removing the last account.
   - Add a Hysteria 2 user with a generated password, saved client link, and optional monthly limit
   - Remove a Hysteria 2 user and revoke their credentials. If they are connected, the script restarts Hysteria 2 to end their session, briefly disconnecting other users.
 - **9) Delete container and config**. Stops the selected Docker container and deletes the corresponding config directory and link files. Automatic quota checks are removed only when they belong to this deployment and no local quota database remains.
@@ -159,7 +159,7 @@ If you cannot establish a proxy connection or services fail to start, check the 
 
 ### 2. Checking Automatic Quota Check Logs
 
-The systemd quota service is named `proxy-quota-check.service`.
+The systemd quota service is named `proxy-quota-check.service`. Cron checks send errors to the system log under `proxy-quota-check` when `logger` and `/dev/log` are available. Otherwise, new cron entries leave stderr available to cron.
 
 - **View recent quota check logs:**
 

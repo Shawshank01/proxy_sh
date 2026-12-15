@@ -50,7 +50,7 @@ if root_owned_quota_path "$fixture/symlink"; then fail 'Trusted a symlink'; fi
 		trusted_root_hysteria_quota_deployment() { return 1; }
 		if quota_scheduler_account "$PWD" 2>errors; then fail 'Ignored untrusted Hysteria settings'; fi
 		quota_data_dir=hysteria/config
-		if check_and_apply_xray_quotas 2>errors; then fail 'Accepted unsafe Hysteria settings'; fi
+		if check_selected_proxy_quotas 2>errors; then fail 'Accepted unsafe Hysteria settings'; fi
 		grep -q 'Hysteria 2' errors
 	fi
 	stat() { if [[ ${*: -1} == */xray ]]; then echo 1001; else echo 1002; fi; }
@@ -137,17 +137,17 @@ touch "$fixture/services/cron.service.active"
 printf '%s\n' '15 * * * * housekeeping --quota-check' >"$personal"
 : >"$fixture/activity"
 
-show_xray_quota_auto_check_status >"$fixture/status"
+show_quota_scheduler_status >"$fixture/status"
 grep -Fq 'Automatic checks: no enabled systemd or cron job found.' "$fixture/status"
 [[ ! -s "$fixture/activity" ]]
 
 # Failure while starting the service leaves no partially configured job.
 touch "$fixture/fail-restart"
-if configure_xray_quota_auto_check <<<$'1\n2' >/dev/null 2>&1; then fail 'Expected systemd failure'; fi
+if configure_quota_scheduler <<<$'1\n2' >/dev/null 2>&1; then fail 'Expected systemd failure'; fi
 [[ ! -e "$PROXY_QUOTA_SERVICE_FILE" && ! -e "$XRAY_QUOTA_RUNNER" ]]
 [[ ! -e "$fixture/services/proxy-quota-check.service.enabled" ]]
 
-configure_xray_quota_auto_check <<<$'1\n2'
+configure_quota_scheduler <<<$'1\n2'
 (
 	cd "$fixture"
 	disable_deleted_deployment_scheduler
@@ -155,26 +155,26 @@ configure_xray_quota_auto_check <<<$'1\n2'
 )
 grep -Fxq "WorkingDirectory=${deployment//%/%%}/." "$PROXY_QUOTA_SERVICE_FILE"
 grep -Fxq "ExecStart=/bin/bash $XRAY_QUOTA_RUNNER --quota-scheduled-daemon 120" "$PROXY_QUOTA_SERVICE_FILE"
-show_xray_quota_auto_check_status >"$fixture/status"
+show_quota_scheduler_status >"$fixture/status"
 grep -Fq 'Systemd service proxy-quota-check.service installed, enablement enabled, running yes, every 2 minutes' "$fixture/status"
 [[ -f "$fixture/services/proxy-quota-check.service.active" && ! -e "$XRAY_QUOTA_CRON_FILE" ]]
 grep -Fxq '15 * * * * housekeeping --quota-check' "$personal"
 
 cp "$PROXY_QUOTA_SERVICE_FILE" "$fixture/active-service"
 touch "$fixture/fail-cron-write"
-if configure_xray_quota_auto_check <<<$'2\n' >/dev/null 2>&1; then fail 'Expected cron setup failure'; fi
+if configure_quota_scheduler <<<$'2\n' >/dev/null 2>&1; then fail 'Expected cron setup failure'; fi
 cmp "$PROXY_QUOTA_SERVICE_FILE" "$fixture/active-service"
 [[ -f "$fixture/services/proxy-quota-check.service.active" && ! -e "$XRAY_QUOTA_CRON_STATE" ]]
 
 # Cron reads the deployment path from the root-owned registration.
-configure_xray_quota_auto_check <<<$'2\n'
+configure_quota_scheduler <<<$'2\n'
 read_quota_cron_state
 [[ "$cron_scope" == system && "$cron_account" == "$account" && "$cron_deployment" == "$deployment" ]]
 (
 	mkdir -p hysteria/config
 	touch xray/user_limits.db hysteria/config/user_limits.db
-	prepare_scheduled_quota_check() { [[ "$1" == "$deployment" ]]; }
-	check_and_apply_xray_quotas() { [[ "$1" == quiet ]] && printf '%s\n' "$quota_data_dir"; }
+	prepare_quota_runtime() { [[ "$1" == "$deployment" ]]; }
+	check_selected_proxy_quotas() { [[ "$1" == quiet ]] && printf '%s\n' "$quota_data_dir"; }
 	[[ "$(main --quota-scheduled-cron)" == $'xray\nhysteria/config' ]]
 	rm xray/user_limits.db
 	[[ "$(main --quota-scheduled-cron)" == hysteria/config ]]
@@ -210,7 +210,7 @@ grep -q '^\*/5 \* \* \* \* PATH=.*--quota-scheduled-cron' "$personal"
 grep -Fxq '15 * * * * housekeeping --quota-check' "$personal"
 (
 	read_visible_quota_crontab() { return 1; }
-	show_xray_quota_auto_check_status >"$fixture/status"
+	show_quota_scheduler_status >"$fixture/status"
 	grep -q 'Status is incomplete' "$fixture/status"
 	if grep -q 'no enabled' "$fixture/status"; then fail 'Misreported hidden cron'; fi
 )
@@ -223,7 +223,7 @@ grep -Fxq '15 * * * * housekeeping --quota-check' "$personal"
 (
 	rm -f xray/user_limits.db
 	touch hysteria/config/user_limits.db
-	show_xray_quota_auto_check_status >"$fixture/status"
+	show_quota_scheduler_status >"$fixture/status"
 	grep -Fq 'Hysteria 2 quotas configured in this deployment' "$fixture/status"
 	grep -Fq 'Automatic checks: no enabled systemd or cron job found.' "$fixture/status"
 )

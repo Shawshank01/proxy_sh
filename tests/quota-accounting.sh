@@ -93,36 +93,36 @@ assert_closed_usage() {
 # Sample traffic across a container restart without double-counting.
 seed 0 300 100 active
 fixture_counter=160
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 360 160 active
 fixture_now=$((fixture_now + 60))
 fixture_counter=220
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 420 220 active
 fixture_now=$((fixture_now + 60))
 fixture_generation="container-a-after-restart"
 fixture_boot_epoch=$((fixture_now - 1))
 fixture_counter=500
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 920 500 active
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 920 500 active
 
 # During a missed cutoff, retain the outgoing baseline and assign the later
 # straddling delta to the closing cycle.
 fixture_now=$((feb + 60))
 fixture_stats_error="interrupted query"
-check_and_apply_xray_quotas quiet 2>/dev/null
+if check_selected_proxy_quotas quiet 2>/dev/null; then fail "Unreported sampling failure"; fi
 assert_usage 0 500 active
 assert_closed_usage 920
 fixture_stats_error=""
 fixture_counter=600
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 0 600 active
 assert_closed_usage 1020
 fixture_now=$((fixture_now + 60))
 fixture_counter=605
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 5 605 active
 assert_equal 5 "$(quota_daemon_sleep_seconds 60 "$((mar - 5))")"
 assert_equal 60 "$(quota_daemon_sleep_seconds 60 "$((mar - 120))")"
@@ -132,7 +132,7 @@ seed 0 900 500 active "# quota-sample|container-a|$((feb - 60))"
 fixture_generation=container-b
 fixture_boot_epoch=$((feb + 1))
 fixture_counter=710
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 710 710 active
 assert_closed_usage 900
 
@@ -140,9 +140,9 @@ assert_closed_usage 900
 # Normal enforcement then re-enables the user and clears the pending action.
 seed 1 1073741824 0 suspended "# quota-sample|container-a|$((feb - 60))"
 fixture_counter=0
-with_xray_quota_lock checkpoint_xray_quota_usage
+with_xray_quota_lock checkpoint_proxy_quota_usage
 assert_usage 0 0 suspended
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 0 0 active
 assert_closed_usage 1073741824
 grep -Fxq "# quota-closed|user|uuid|$jan|$feb|1073741824|0" xray/user_limits.db
@@ -155,21 +155,21 @@ fixture_boot_epoch=$jan
 fixture_generation=container-a
 fixture_counter=1073741824
 fixture_reload_status=1
-if check_and_apply_xray_quotas quiet >/dev/null 2>&1; then
+if check_selected_proxy_quotas quiet >/dev/null 2>&1; then
 	fail 'expected a reload failure'
 fi
 assert_usage 1073741824 1073741824 active
 fixture_reload_status=0
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 1073741824 1073741824 suspended
 
 # Resetting usage keeps the sampled counter baseline.
 seed 0 20 100 active "# quota-sample|container-a|$fixture_now"
 fixture_counter=110
-with_xray_quota_lock _reset_xray_user_usage user
+with_xray_quota_lock _reset_proxy_user_usage user
 assert_usage 0 110 active
 fixture_counter=115
-check_and_apply_xray_quotas quiet
+check_selected_proxy_quotas quiet
 assert_usage 5 115 active
 
 # Opening quota status samples traffic, but applying a quota is a separate action.
@@ -192,7 +192,7 @@ cmp saved.db xray/user_limits.db
 fixture_stats_error=""
 
 (
-	configure_xray_quota_auto_check() { printf '%s\n' configured >>scheduler-calls; }
+	configure_quota_scheduler() { printf '%s\n' configured >>scheduler-calls; }
 	prompt_install_quota_scheduler 0 </dev/null >prompt
 	[[ ! -s prompt && ! -e scheduler-calls ]]
 	prompt_install_quota_scheduler 1 <<<$'invalid\nn' >prompt
@@ -215,7 +215,7 @@ for amount in 1 2 1048576; do
 	*) expected='1.00 MiB' ;;
 	esac
 	for traffic in '' missing-traffic.json; do
-		show_xray_quota_status "$traffic" >status
+		show_selected_quota_status "$traffic" >status
 		grep -Fq "usage=$expected /" status
 	done
 done
