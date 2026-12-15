@@ -6,28 +6,60 @@ on:
     - main
     paths:
     - 'proxy.sh'
-    - 'install.sh'
-    - '.github/workflows/update-checksum.yml'
-  workflow_dispatch:
-
-
-concurrency:
-  group: proxy-sh-release-artifacts
-  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  update-checksum:
-    if: github.ref == 'refs/heads/main'
+  check-version:
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.version.outputs.changed }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Compare SCRIPT_VERSION across the entire push
+      id: version
+      env:
+        BEFORE: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+        version_at() {
+          git show "$1:proxy.sh" | sed -nE 's/^SCRIPT_VERSION="([0-9]+(\.[0-9]+)+)"$/\1/p'
+        }
+        current=$(version_at "$GITHUB_SHA")
+        [[ "$current" =~ ^[0-9]+(\.[0-9]+)+$ ]] || {
+          echo "::error::Expected one valid SCRIPT_VERSION in proxy.sh"
+          exit 1
+        }
+        previous=""
+        if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+          previous=$(version_at "$BEFORE")
+        fi
+        if [[ "$previous" == "$current" ]]; then
+          echo "SCRIPT_VERSION remains $current. Skipping release signing."
+        else
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+        fi
+
+  update-checksum:
+    needs: check-version
+    if: needs.check-version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: proxy-sh-release-artifacts
+      cancel-in-progress: false
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v7
       with:
-        ref: main
+        ref: ${{ github.sha }}
         fetch-depth: 0
         persist-credentials: false
 
@@ -76,6 +108,8 @@ jobs:
           awk -v url="$installer_url" '
             /^curl / {
               sub(/https:\/\/raw\.githubusercontent\.com\/[^[:space:]]+\/install\.sh[[:space:]]/, url " ")
+              # The new installer resolves the latest signed revision itself.
+              sub(/ \| bash -s -- --release-commit [0-9a-f]+$/, " | bash")
             }
             { print }
           ' README.md > "$signing_dir/README.md"

@@ -6254,16 +6254,22 @@ show_hysteria_links() {
 
 # --- Self-update subsystem ---
 
+latest_signed_revision() {
+	local revision
+	revision=$(curl -fsSL --max-time 10 'https://api.github.com/repos/Shawshank01/proxy_sh/commits?sha=main&path=proxy.sh.sig&per_page=1' |
+		jq -er '.[0].sha') || return 1
+	[[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return 1
+	printf '%s\n' "$revision"
+}
+
 fetch_latest_script_version() {
-	local cache_bust script_body
-	cache_bust="?$(date +%s)"
-	script_body=$(curl -fsSL --max-time 10 "https://raw.githubusercontent.com/Shawshank01/proxy_sh/main/proxy.sh${cache_bust}" 2>/dev/null) || return 1
+	local revision=$1 script_body
+	script_body=$(curl -fsSL --max-time 10 "https://raw.githubusercontent.com/Shawshank01/proxy_sh/$revision/proxy.sh" 2>/dev/null) || return 1
 	sed -nE 's/^SCRIPT_VERSION="([0-9]+(\.[0-9]+)+)"$/\1/p' <<<"$script_body"
 }
 
 perform_script_update() {
-	local cache_bust script_path script_dir tmp_script tmp_sha tmp_sig tmp_public_key
-	cache_bust="?$(date +%s)"
+	local revision=$1 script_path script_dir tmp_script tmp_sha tmp_sig tmp_public_key
 	script_path=$(resolve_script_path) || return 1
 	script_dir=$(dirname "$script_path")
 
@@ -6282,19 +6288,19 @@ perform_script_update() {
 		return 1
 	fi
 	echo -e "${YELLOW}Downloading update and verifying signature...${NC}"
-	if ! curl -fsSL --max-time 20 "https://raw.githubusercontent.com/Shawshank01/proxy_sh/main/proxy.sh${cache_bust}" >"$tmp_script"; then
+	if ! curl -fsSL --max-time 20 "https://raw.githubusercontent.com/Shawshank01/proxy_sh/$revision/proxy.sh" >"$tmp_script"; then
 		rm -f "$tmp_script" "$tmp_sha" "$tmp_sig"
 		echo -e "${RED}Failed to download update; the current script was not changed.${NC}"
 		return 1
 	fi
 
-	if ! curl -fsSL --max-time 10 "https://raw.githubusercontent.com/Shawshank01/proxy_sh/main/proxy.sh.sha256${cache_bust}" >"$tmp_sha"; then
+	if ! curl -fsSL --max-time 10 "https://raw.githubusercontent.com/Shawshank01/proxy_sh/$revision/proxy.sh.sha256" >"$tmp_sha"; then
 		rm -f "$tmp_script" "$tmp_sha" "$tmp_sig"
 		echo -e "${RED}Failed to download checksum file (proxy.sh.sha256); update aborted for safety.${NC}"
 		return 1
 	fi
 
-	if ! curl -fsSL --max-time 10 "https://raw.githubusercontent.com/Shawshank01/proxy_sh/main/proxy.sh.sig${cache_bust}" >"$tmp_sig"; then
+	if ! curl -fsSL --max-time 10 "https://raw.githubusercontent.com/Shawshank01/proxy_sh/$revision/proxy.sh.sig" >"$tmp_sig"; then
 		rm -f "$tmp_script" "$tmp_sha" "$tmp_sig"
 		echo -e "${RED}Failed to download release signature (proxy.sh.sig); update aborted for safety.${NC}"
 		return 1
@@ -6364,8 +6370,9 @@ perform_script_update() {
 }
 
 auto_check_script_update() {
-	local latest_version
-	latest_version=$(fetch_latest_script_version) || return 0
+	local latest_version revision
+	revision=$(latest_signed_revision 2>/dev/null) || return 0
+	latest_version=$(fetch_latest_script_version "$revision") || return 0
 	[[ -n "$latest_version" ]] || return 0
 
 	if [[ "$SCRIPT_VERSION" != "$latest_version" ]]; then
@@ -6375,14 +6382,14 @@ auto_check_script_update() {
 			echo -e "${YELLOW}Continuing with current version.${NC}"
 			return
 		fi
-		perform_script_update
+		perform_script_update "$revision"
 	fi
 }
 
 update_script() {
 	echo -e "${YELLOW}Checking for updates...${NC}"
-	local latest_version
-	if ! latest_version=$(fetch_latest_script_version) || [[ -z "$latest_version" ]]; then
+	local latest_version revision
+	if ! revision=$(latest_signed_revision) || ! latest_version=$(fetch_latest_script_version "$revision") || [[ -z "$latest_version" ]]; then
 		echo -e "${RED}Could not check for updates. Please check your internet connection or the repository URL.${NC}"
 		return 1
 	fi
@@ -6399,7 +6406,7 @@ update_script() {
 		return
 	fi
 
-	perform_script_update
+	perform_script_update "$revision"
 }
 
 # --- Entrypoint ---

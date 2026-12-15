@@ -236,8 +236,13 @@ bootstrap_install_release() (
 	trap 'rm -rf -- "$downloaded"' EXIT
 	calling_directory=$(pwd -P) || return 1
 	if [[ -z "$revision" ]]; then
-		revision=$(bootstrap_fetch -H 'Accept: application/vnd.github.sha' \
-			"https://api.github.com/repos/$INSTALLER_REPOSITORY/commits/main") || return 1
+		# main can contain unreleased edits. Resolve the last signature commit
+		# without requiring jq on a fresh machine.
+		local commits
+		commits=$(bootstrap_fetch "https://api.github.com/repos/$INSTALLER_REPOSITORY/commits?sha=main&path=proxy.sh.sig&per_page=1") || return 1
+		if [[ "$commits" =~ '"sha"'[[:space:]]*:[[:space:]]*'"'([0-9a-f]{40})'"' ]]; then
+			revision=${BASH_REMATCH[1]}
+		fi
 	fi
 	[[ "$revision" =~ ^[0-9a-f]{40}$ ]] || {
 		bootstrap_error 'Could not resolve a full release commit SHA.'

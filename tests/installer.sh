@@ -56,8 +56,8 @@ cat >"$fixture/bin/curl" <<'EOF'
 set -euo pipefail
 url=${*: -1}
 printf '%s\n' "$url" >>"$PROXY_INSTALLER_FIXTURE/requests"
-if [[ "$url" == */commits/main ]]; then
-	printf '0123456789012345678901234567890123456789\n'
+if [[ "$url" == */commits\?sha=main\&path=proxy.sh.sig\&per_page=1 ]]; then
+	printf '[\n  {\n    "sha": "0123456789012345678901234567890123456789"\n  }\n]\n'
 	exit
 fi
 if [[ "$url" == */install.sh ]]; then
@@ -117,7 +117,7 @@ if [[ -n "${PROXY_INSTALLER_TEST_USER:-}" ]]; then
 fi
 [[ "$(cat "$fixture/requests")" == "$(printf '%s\n' \
 	"$installer_url" \
-	'https://api.github.com/repos/Shawshank01/proxy_sh/commits/main' \
+	'https://api.github.com/repos/Shawshank01/proxy_sh/commits?sha=main&path=proxy.sh.sig&per_page=1' \
 	"https://raw.githubusercontent.com/Shawshank01/proxy_sh/$revision/"{proxy.sh,proxy.sh.sha256,proxy.sh.sig})" ]]
 
 # A repeat install keeps a working, already-installed script and its files.

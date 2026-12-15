@@ -453,4 +453,19 @@ new_case acme-cleanup
 	[[ ! -e hysteria ]]
 )
 
+new_case signed-update
+(
+	signed=0123456789012345678901234567890123456789
+	curl() {
+		case ${*: -1} in
+		*'commits?sha=main&path=proxy.sh.sig&per_page=1') printf '[{"sha":"%s"}]\n' "$signed" ;;
+		*/"$signed"/proxy.sh) echo 'SCRIPT_VERSION="99.0.0"' ;;
+		*) return 1 ;;
+		esac
+	}
+	perform_script_update() { echo "$1" >requested; }
+	update_script <<<y >output
+	[[ $(cat requested) == "$signed" ]]
+)
+
 echo 'Deployment lifecycle regression tests passed.'
