@@ -991,7 +991,15 @@ apply_proxy_image_change() (
 
 change_xray_image() {
 	ensure_docker_compose && ensure_jq || return 1
-	with_xray_quota_lock apply_proxy_image_change xray Xray xray_server "$@"
+	with_xray_quota_lock apply_proxy_image_change xray Xray xray_server "$@" || return
+
+	local version
+	if version=$(timeout 5s $SUDO docker exec xray_server xray version 2>/dev/null |
+		awk '$1 == "Xray" && NF > 1 { print $2 }') && [[ -n "$version" ]]; then
+		printf 'Xray version: %s\n' "$version"
+	else
+		echo -e "${YELLOW}Could not read the running Xray version.${NC}" >&2
+	fi
 }
 
 change_hysteria_image() {

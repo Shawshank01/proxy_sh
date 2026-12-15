@@ -79,6 +79,9 @@ exec)
 	if [[ "$*" == 'exec hysteria hysteria version' ]]; then
 		[[ "$(cat image running)" == $'sha256:new\ntrue' && ! -e fail-version-query ]]
 		printf 'Hysteria 2 banner\nVersion:\tv2.14.0\nBuildType:\trelease\n'
+	elif [[ "$*" == 'exec xray_server xray version' ]]; then
+		[[ "$(cat image running)" == $'sha256:new\ntrue' && ! -e fail-version-query ]]
+		printf 'Xray 26.11.9 (Xray, Penetrates Everything.) Custom (go1.27.4 linux/amd64)\nA unified platform for anti-censorship.\n'
 	else
 		[[ "$*" == *'xray api statsquery'* ]]
 	fi
@@ -206,6 +209,16 @@ fi
 cmp before.yml xray/docker-compose.yml
 [[ "$(cat image running)" == $'sha256:old\ntrue' ]]
 assert_no_stage '.update.*'
+
+rm fail-start
+update_xray >output 2>&1
+grep -Fxq 'Xray version: 26.11.9' output
+update_xray >output 2>&1
+grep -Fq 'already running the requested image and configuration' output
+grep -Fxq 'Xray version: 26.11.9' output
+: >fail-version-query
+update_xray >output 2>&1
+grep -Fq 'Could not read the running Xray version.' output
 
 setup_hysteria() {
 	mkdir -p hysteria/config
