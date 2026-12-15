@@ -238,7 +238,10 @@ disable_deleted_deployment_scheduler
 	delete_xray
 	delete_hysteria
 	mkdir hysteria
-	delete_container() { rmdir "$2"; }
+	delete_container() {
+		if flock -n "$2" true; then fail 'Hysteria deletion did not hold the quota lock'; fi
+		rmdir "$2"
+	}
 	delete_hysteria
 )
 

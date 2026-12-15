@@ -120,7 +120,7 @@ n
 
 
 proxy.example.org
-fixture
+${2-fixture}
 $1
 EOF
 }
@@ -155,7 +155,8 @@ grep -Fq 'Restore deployment from existing config' output
 if grep -Eq 'fixture-private-key|vless://' output; then fail 'Credentials printed on failed startup'; fi
 
 new_case xray-success
-run_xray_install y
+run_xray_install y ""
+grep -q '#xray-.' xray/vless_links.txt
 [[ "$(stat -c %a xray/server.jsonc)" == 600 ]]
 grep -Fq 'Xray is running' output
 grep -q '^vless://' output
@@ -323,6 +324,18 @@ new_case xray-empty-key
 	grep -q 'Server address' errors
 	grep -q 'could not generate a link' output
 	grep -q '|fixture|' xray/user_limits.db
+)
+
+new_case hysteria-existing-container
+(
+	docker() {
+		[[ "$*" == 'ps -a -q -f name=^/hysteria$' ]] || return 1
+		echo stopped-container
+	}
+	if install_hysteria <<<0 >output 2>errors; then fail 'Ignored existing Hysteria container'; fi
+	grep -q 'Hysteria 2 container already exists' errors
+	[[ ! -s output && ! -e hysteria ]]
+	assert_no_stage '.hysteria.*'
 )
 
 new_case hysteria-invalid-limit

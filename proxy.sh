@@ -1357,7 +1357,7 @@ delete_xray() {
 
 delete_hysteria() {
 	[[ -d hysteria ]] || return 0
-	delete_container "Hysteria 2" "hysteria" || return 1
+	with_hysteria_quota_lock delete_container "Hysteria 2" "hysteria" || return 1
 	disable_deleted_deployment_scheduler
 }
 
@@ -2084,7 +2084,8 @@ EOL
 		read -p "Enter your server IP address or domain: " SERVER_ADDR || return 1
 		require_valid_server_address "$SERVER_ADDR" && break
 	done
-	read -p "Enter a remarks name for this server: " REMARKS || return 1
+	read -r -p "Enter a remarks name for this server [Default: xray]: " REMARKS || return 1
+	REMARKS=${REMARKS:-xray}
 
 	# Determine the SNI domain (first serverName, fallback to target host if list empty)
 	SNI_DOMAIN=$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.realitySettings.serverNames[0] // empty' server.jsonc 2>/dev/null | head -n1)
@@ -2847,7 +2848,7 @@ issue_hysteria_ip_certificate() {
 }
 
 install_hysteria() (
-	local address host port mode cert_path key_path san
+	local address host port mode cert_path key_path san container_id
 	local challenge_port fingerprint staging start_confirm acme_mount="" acme_email
 	local enable_ech ech_public_name="" ech_config link_query="" link_endpoint
 	local obfs_choice obfs_type="" obfs_password
@@ -2860,6 +2861,11 @@ install_hysteria() (
 
 	if [[ -e hysteria || -L hysteria ]]; then
 		echo "A Hysteria 2 deployment already exists. Choose Restore deployment from existing config."
+		return 1
+	fi
+	container_id=$($SUDO docker ps -a -q -f 'name=^/hysteria$') || return 1
+	if [[ -n "$container_id" ]]; then
+		echo "A Hysteria 2 container already exists. Locate its deployment before installing again." >&2
 		return 1
 	fi
 	if command -v ss >/dev/null; then
