@@ -16,10 +16,11 @@ set -euo pipefail
 
 case "$1" in
 ps)
+	if [[ "$2" == -q && $(cat running 2>/dev/null || true) != true ]]; then exit 0; fi
 	[[ ! -s image && ! -s ../image ]] || echo fixture-container
 	;;
 pull)
-	if [[ "${PWD##*/}" == hysteria || "${PWD##*/}" == xray ]]; then cd ..; fi
+	if [[ "${PWD##*/}" == hysteria || "${PWD##*/}" == shadowsocks || "${PWD##*/}" == xray ]]; then cd ..; fi
 	printf 'pull %s\n' "$2" >>events
 	;;
 image)
@@ -36,7 +37,8 @@ run)
 			mkdir ../xray
 			printf 'existing config\n' >../xray/server.jsonc
 		fi
-		[[ ! -e ../reject-config ]]
+		echo 'Xray validation banner'
+		[[ ! -e ../reject-config ]] || { echo 'invalid fixture config'; exit 1; }
 	fi
 	;;
 compose)
@@ -51,6 +53,7 @@ compose)
 		image=$(awk -F'"' '/image:/ { print $2 }')
 		printf 'up %s %s\n' "$service" "$image" >>../events
 		printf '%s\n' "$image" >../image
+		if [[ "$image" == sha256:new && -e ../fail-compose ]]; then exit 1; fi
 		if [[ "$*" == *'--no-start'* || ("$image" == sha256:new && -e ../fail-start) ]]; then
 			echo false >../running
 		else
@@ -59,7 +62,7 @@ compose)
 	fi
 	;;
 inspect)
-	# Hysteria checks startup from the deployment's parent, Xray from its directory.
+	# Read the fixture state from the deployment root or a service directory.
 	[[ -e image ]] || cd ..
 	image=$(cat image)
 	running=$(cat running)
@@ -79,6 +82,9 @@ exec)
 	if [[ "$*" == 'exec hysteria hysteria version' ]]; then
 		[[ "$(cat image running)" == $'sha256:new\ntrue' && ! -e fail-version-query ]]
 		printf 'Hysteria 2 banner\nVersion:\tv2.14.0\nBuildType:\trelease\n'
+	elif [[ "$*" == 'exec ssserver ssserver --version' ]]; then
+		[[ "$(cat image running)" == $'sha256:new\ntrue' && ! -e fail-version-query ]]
+		echo 'shadowsocks 1.23.5'
 	elif [[ "$*" == 'exec xray_server xray version' ]]; then
 		[[ "$(cat image running)" == $'sha256:new\ntrue' && ! -e fail-version-query ]]
 		printf 'Xray 26.11.9 (Xray, Penetrates Everything.) Custom (go1.27.4 linux/amd64)\nA unified platform for anti-censorship.\n'
@@ -142,6 +148,7 @@ new_case xray-invalid-config
 if run_xray_install y; then fail 'Xray installed a rejected config'; fi
 [[ ! -e xray ]]
 grep -Fxq validate events
+grep -Fxq "invalid fixture config" output
 assert_no_stage '.xray.*'
 
 new_case xray-concurrent-install
@@ -173,7 +180,14 @@ checkpoint_xray_quota_usage() { :; }
 (
 	cp xray/server.jsonc original
 	cp xray/vless_links.txt links
-	docker() { [[ $1 == inspect ]] && echo sha256:pinned; }
+	container_running=true
+	docker() {
+		[[ $1 == inspect ]] || return 1
+		case "$*" in
+		*State.Running*) echo "sha256:pinned $container_running" ;;
+		*) echo sha256:pinned ;;
+		esac
+	}
 	prompt_reality_target() {
 		[[ $1 == sha256:pinned ]] || return 1
 		REALITY_TARGET=changed.org:443
@@ -194,6 +208,19 @@ checkpoint_xray_quota_usage() { :; }
 	[[ $(wc -l <restarts) -eq 2 ]]
 	cmp original xray/server.jsonc
 	cmp links xray/vless_links.txt
+	(
+		container_running=false
+		checkpoint_xray_quota_usage() { echo checkpoint >>unexpected; }
+		reload_xray_container() { echo restart >>unexpected; }
+		wait_for_xray_image() { echo wait >>unexpected; return 1; }
+		change_xray_reality_target >output 2>&1
+		[[ ! -e unexpected ]]
+		grep -q 'next start' output
+		grep -q changed.org xray/server.jsonc
+		grep -q 'sni=changed.org' xray/vless_links.txt
+		cp original xray/server.jsonc
+		cp links xray/vless_links.txt
+	)
 	touch ready
 	change_xray_reality_target >output 2>&1
 	grep -q changed.org xray/vless_links.txt
@@ -212,6 +239,7 @@ assert_no_stage '.update.*'
 
 rm fail-start
 update_xray >output 2>&1
+if grep -Fq "Xray validation banner" output; then fail "Leaked validation banner"; fi
 grep -Fxq 'Xray version: 26.11.9' output
 update_xray >output 2>&1
 grep -Fq 'already running the requested image and configuration' output
@@ -309,13 +337,22 @@ new_case shadowsocks
 	umask 022
 	input=$'1\n12345\nn\nuser1\nexample.org\ntest'
 	install_shadowsocks <<<"$input"$'\nn' >output
+	grep -Fq 'No configuration was saved.' output
 	[[ ! -e shadowsocks ]]
+	if grep -Eq '"password"|ss://' output; then fail 'Printed Shadowsocks credentials before confirmation'; fi
 	assert_no_stage '.shadowsocks.*'
 	echo existing >image
 	if install_shadowsocks <<<"$input"$'\ny' >output 2>&1; then fail 'Ignored existing ssserver'; fi
 	grep -q 'ssserver container already exists' output
 	: >image
 	docker() { :; }
+	echo sha256:new >image
+	echo false >running
+	if install_shadowsocks <<<"$input"$'\ny' >output 2>&1; then fail 'Accepted stopped ssserver'; fi
+	[[ -s shadowsocks/ss_links.txt ]]
+	if grep -Eq '"password"|ss://' output; then fail 'Printed credentials on failed startup'; fi
+	mv shadowsocks failed-install
+	echo true >running
 	install_shadowsocks <<<"$input"$'\ny' >output
 	for file in shadowsocks/{server.json,docker-compose.yml,ss_links.txt}; do
 		[[ $(stat -c %a "$file") == 600 ]]
@@ -323,6 +360,45 @@ new_case shadowsocks
 	cp shadowsocks/server.json original
 	if install_shadowsocks <<<"$input"$'\ny' >output 2>&1; then fail 'Reinstalled Shadowsocks'; fi
 	cmp original shadowsocks/server.json
+)
+
+(
+	cd "$fixture/shadowsocks"
+	cp shadowsocks/docker-compose.yml before.yml
+	echo sha256:old >image
+	touch fail-compose
+	if update_shadowsocks >output 2>&1; then fail 'Ignored Compose failure'; fi
+	[[ $(cat image running) == $'sha256:old\ntrue' ]]
+	cmp before.yml shadowsocks/docker-compose.yml
+	rm fail-compose
+	touch fail-start
+	for previous in true false; do
+		echo sha256:old >image
+		echo "$previous" >running
+		if update_shadowsocks >output 2>&1; then fail 'Ignored failed Shadowsocks readiness'; fi
+		[[ $(cat image) == sha256:old && $(cat running) == "$previous" ]]
+		if change_container_version <<<$'3\nv1.2.3' >output 2>&1; then fail 'Accepted broken Shadowsocks version'; fi
+		[[ $(cat image) == sha256:old && $(cat running) == "$previous" ]]
+		cmp before.yml shadowsocks/docker-compose.yml
+		assert_no_stage '.update.*'
+	done
+	rm image running
+	if change_container_version <<<$'3\nv1.2.3' >output 2>&1; then fail 'Accepted broken initial version'; fi
+	[[ ! -e image && ! -e running ]]
+	rm fail-start
+	change_container_version <<<$'3\nv1.2.3' >output 2>&1
+	grep -Fq ':v1.2.3' shadowsocks/docker-compose.yml
+	grep -Fxq 'Shadowsocks version: 1.23.5' output
+	update_shadowsocks >output 2>&1
+	grep -Fxq 'Shadowsocks version: 1.23.5' output
+	cmp before.yml shadowsocks/docker-compose.yml
+	update_shadowsocks >output 2>&1
+	grep -Fq 'already running' output
+	grep -Fxq 'Shadowsocks version: 1.23.5' output
+	touch fail-version-query
+	update_shadowsocks >output 2>&1
+	grep -Fq 'Could not read the running Shadowsocks version' output
+	rm fail-version-query
 )
 
 new_case xray-empty-key
@@ -389,7 +465,6 @@ new_case hysteria-file-checkpoint
 
 (
 	cd "$fixture/shadowsocks"
-	docker() { :; }
 	reload_shadowsocks_container() { echo reload >>restarts; }
 	add_shadowsocks_user <<<$'invalid/path\nexample.org\nremarks' >output 2>errors
 	grep -q 'Server address' errors
@@ -400,6 +475,12 @@ new_case hysteria-file-checkpoint
 	done
 	change_container_version <<<$'3\n  latest  ' >output
 	grep -Fq "$SS_DOCKER_IMAGE" shadowsocks/docker-compose.yml
+	grep -Fxq 'Shadowsocks version: 1.23.5' output
+	cp shadowsocks/server.json before-cancel
+	remove_shadowsocks_user <<<0 >output
+	grep -Fq '0) Cancel' output
+	cmp before-cancel shadowsocks/server.json
+	[[ $(cat restarts) == reload ]]
 	run_main_menu <<<9 >output
 	grep -q '0) Back' output
 	run_main_menu <<<$'9\n0' >output
@@ -419,6 +500,74 @@ new_case hysteria-file-checkpoint
 	grep -q '24-hour' errors
 	anchor=$(get_quota_db_records | cut -d'|' -f4)
 	[[ $(date -u -d "@$anchor" '+%d %H:%M') == '15 15:30' ]]
+)
+
+new_case offline-edits
+(
+	cp -R "$fixture/xray-success/xray" .
+	cp -R "$fixture/shadowsocks/shadowsocks" .
+	docker() {
+		if [[ $1 == ps ]]; then
+			[[ $2 == -q && $3 == -f ]] || return 1
+			[[ $mode != error ]] || return 1
+			if [[ $mode == running ]]; then echo fixture-container; fi
+		else
+			echo "$*" >>"$fixture/offline-edits/actions"
+		fi
+	}
+	for mode in stopped absent; do
+		add_xray_user <<<$'n\n' >output
+		[[ $(get_quota_db_records | wc -l) -eq 2 ]]
+		remove_xray_user <<<2 >output 2>&1
+		[[ $(get_quota_db_records | wc -l) -eq 1 ]]
+		count=$(jq '.users | length' shadowsocks/server.json)
+		add_shadowsocks_user <<<'' >output
+		[[ $(jq '.users | length' shadowsocks/server.json) -eq $((count + 1)) ]]
+		remove_shadowsocks_user <<<$((count + 1)) >output
+		[[ $(jq '.users | length' shadowsocks/server.json) -eq $count ]]
+	done
+	[[ ! -e actions ]]
+	mode=error
+	cp shadowsocks/server.json original
+	if add_shadowsocks_user <<<'' >output 2>&1; then fail 'Ignored failed container lookup'; fi
+	cmp original shadowsocks/server.json
+	mode=running
+	reload_xray_container >output
+	reload_shadowsocks_container >output
+	[[ $(cat actions) == $'compose restart xray\ncompose restart ssserver' ]]
+)
+
+new_case restore-proxies
+(
+	cp -R "$fixture/xray-success/xray" .
+	cp -R "$fixture/shadowsocks/shadowsocks" .
+	restore_deployment <<<0 >output
+	grep -q 'Hysteria 2 configuration not found' output
+	cp -R "$fixture/hysteria-invalid-limit/hysteria" .
+	restore_deployment <<<0 >output
+	for file in docker-compose.yml config/hysteria.yaml hysteria_links.txt; do
+		grep -Fxq "  - hysteria/$file" output
+	done
+	docker() {
+		case $1 in
+		ps) if [[ $mode != absent ]]; then echo fixture; fi ;;
+		inspect) echo false ;;
+		compose) echo "$*" >>../actions ;;
+		esac
+	}
+	echo sha256:new >image
+	for proxy in xray shadowsocks; do
+		: >actions
+		for mode in stopped absent; do
+			echo true >running
+			"restore_$proxy" >output
+			grep -Eq '^(ss|vless)://' output
+		done
+		[[ $(cat actions) == $'compose start\ncompose up -d' ]]
+		echo false >running
+		if "restore_$proxy" >output 2>&1; then fail "Restored unready $proxy"; fi
+		if grep -Eq '^(ss|vless)://' output; then fail "Printed links for unready $proxy"; fi
+	done
 )
 
 new_case restore-hysteria

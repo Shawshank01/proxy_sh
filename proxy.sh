@@ -19,7 +19,7 @@ set -euo pipefail
 #
 
 # --- Configuration & Colors ---
-SCRIPT_VERSION="7.3.8"
+SCRIPT_VERSION="7.3.9"
 DEFAULT_UUIDS=1
 DEFAULT_SHORTIDS=1
 DEFAULT_SS_USERS=1
@@ -596,169 +596,37 @@ check_environment() {
 
 # --- Shared container lifecycle ---
 
-reload_xray_container() {
-	if [[ "${XRAY_QUOTA_SCHEDULED:-0}" -eq 1 ]]; then
+reload_running_proxy() {
+	local directory=$1 service=$2 container=$3 label=$4 running
+	running=$($SUDO docker ps -q -f "name=^/${container}\$") || return 1
+	if [[ -z "$running" ]]; then
+		echo "$label is not running. Saved changes will apply on the next start."
+		return 0
+	fi
+	if [[ "${XRAY_QUOTA_SCHEDULED:-0}" == 1 && "$service" == xray ]]; then
 		local container_id
 		container_id=$(scheduled_xray_container) || return 1
 		docker restart "$container_id"
 		return
 	fi
-	if [[ ! -d "xray" ]] || [[ ! -f "xray/docker-compose.yml" ]]; then
-		echo -e "${RED}xray/docker-compose.yml not found.${NC}"
+	if [[ ! -f "$directory/docker-compose.yml" ]]; then
+		echo -e "${RED}$directory/docker-compose.yml not found.${NC}" >&2
 		return 1
 	fi
+	ensure_docker_compose || return 1
+	if ! (cd "$directory" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" restart "$service"); then
+		echo -e "${RED}Failed to reload $label container.${NC}" >&2
+		return 1
+	fi
+	echo -e "${GREEN}$label container reloaded successfully.${NC}"
+}
 
-	if ! ensure_docker_compose; then
-		return 1
-	fi
-
-	if (cd xray && $SUDO "${DOCKER_COMPOSE_CMD[@]}" restart xray); then
-		echo -e "${GREEN}Xray container reloaded successfully.${NC}"
-		return 0
-	else
-		echo -e "${RED}Failed to reload Xray container.${NC}"
-		return 1
-	fi
+reload_xray_container() {
+	reload_running_proxy xray xray xray_server Xray
 }
 
 reload_shadowsocks_container() {
-	if [[ ! -d "shadowsocks" ]] || [[ ! -f "shadowsocks/docker-compose.yml" ]]; then
-		echo -e "${RED}shadowsocks/docker-compose.yml not found.${NC}"
-		return 1
-	fi
-
-	if ! ensure_docker_compose; then
-		return 1
-	fi
-
-	if (cd shadowsocks && $SUDO "${DOCKER_COMPOSE_CMD[@]}" restart ssserver); then
-		echo -e "${GREEN}Shadowsocks container reloaded successfully.${NC}"
-		return 0
-	else
-		echo -e "${RED}Failed to reload Shadowsocks container.${NC}"
-		return 1
-	fi
-}
-
-restore_compose_and_restart() {
-	local dir=$1
-	local backup_file=$2
-
-	if ! cp -p "$backup_file" "$dir/docker-compose.yml"; then
-		echo -e "${RED}Failed to restore the previous docker-compose.yml.${NC}" >&2
-		return 1
-	fi
-
-	if (cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d); then
-		echo -e "${YELLOW}Previous container configuration restored.${NC}"
-		return 0
-	fi
-
-	echo -e "${RED}Previous compose file was restored, but the container could not be restarted. Manual recovery is required.${NC}" >&2
-	return 1
-}
-
-release_version_lock_if_needed() {
-	local dir=$1
-	local base_image=$2
-	local default_tag=$3
-	local service=$4
-
-	if [[ ! -f "$dir/docker-compose.yml" ]]; then
-		return 0
-	fi
-
-	local current_image
-	current_image=$(compose_service_image "$service" "$dir/docker-compose.yml") || return 1
-
-	local expected_default="$base_image"
-	if [[ -n "$default_tag" ]]; then
-		expected_default="${base_image}:${default_tag}"
-	fi
-
-	if [[ "$current_image" != "$expected_default" ]] && [[ "$current_image" != "$base_image" ]]; then
-		if ! ensure_docker_compose; then
-			return 1
-		fi
-
-		echo -e "${YELLOW}Releasing version lock ($current_image) and resetting to latest...${NC}"
-		local tmp_file backup_file
-		make_temp_file tmp_file || return 1
-		make_temp_file backup_file || return 1
-		cp -p "$dir/docker-compose.yml" "$backup_file" || return 1
-
-		if ! compose_service_image "$service" "$dir/docker-compose.yml" "$expected_default" >"$tmp_file"; then
-			rm -f "$tmp_file" "$backup_file"
-			echo -e "${RED}Failed to update docker-compose.yml to release lock.${NC}"
-			return 1
-		fi
-		apply_preserved_file_metadata "$dir/docker-compose.yml" "$tmp_file"
-		mv "$tmp_file" "$dir/docker-compose.yml" || return 1
-
-		echo "Recreating container with latest image..."
-		if (cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" pull &&
-			$SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d); then
-			rm -f "$backup_file"
-			echo -e "${GREEN}Reset to latest version successfully.${NC}"
-			return 2
-		fi
-
-		echo -e "${RED}Failed to recreate container with latest image. Rolling back...${NC}"
-		restore_compose_and_restart "$dir" "$backup_file" || true
-		rm -f "$backup_file"
-		return 1
-	fi
-	return 0
-}
-
-update_container() {
-	local container_name=$1
-	local compose_dir=$2
-	local base_image=$3
-	local default_tag=${4:-}
-
-	if ! ensure_docker_compose; then
-		return 1
-	fi
-
-	if ! $SUDO docker ps -a -q -f name="^/${container_name}$" | grep -q .; then
-		echo -e "${RED}Container '${container_name}' not found. Cannot update.${NC}"
-		return 1
-	fi
-
-	# Release version lock if present
-	local lock_status=0
-	release_version_lock_if_needed "$compose_dir" "$base_image" "$default_tag" "$container_name" || lock_status=$?
-	if [[ "$lock_status" -eq 1 ]]; then
-		return 1
-	elif [[ "$lock_status" -eq 2 ]]; then
-		return 0
-	fi
-
-	local old_img_id=""
-	old_img_id=$($SUDO docker inspect -f '{{.Image}}' "$container_name" 2>/dev/null || true)
-
-	echo "Updating ${container_name} to latest image..."
-
-	if ! (cd "$compose_dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" pull); then
-		echo -e "${RED}Failed to pull latest image for ${container_name}.${NC}"
-		return 1
-	fi
-
-	if ! (cd "$compose_dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d); then
-		echo -e "${RED}Failed to update ${container_name}.${NC}"
-		return 1
-	fi
-
-	local new_img_id=""
-	new_img_id=$($SUDO docker inspect -f '{{.Image}}' "$container_name" 2>/dev/null || true)
-
-	if [[ -n "$old_img_id" && -n "$new_img_id" && "$old_img_id" == "$new_img_id" ]]; then
-		echo -e "${GREEN}${container_name} is already up to date.${NC}"
-	else
-		echo -e "${GREEN}${container_name} updated successfully.${NC}"
-	fi
-	return 0
+	reload_running_proxy shadowsocks ssserver ssserver Shadowsocks
 }
 
 compose_service_image() {
@@ -812,9 +680,11 @@ start_compose_service_image() {
 validate_xray_config() {
 	local image_id=$1 config_file=$2
 	# The Compose service reads its owner-only configuration as root.
-	if ! $SUDO docker run --rm --network none --user 0:0 --entrypoint xray \
+	local diagnostics
+	if ! diagnostics=$($SUDO docker run --rm --network none --user 0:0 --entrypoint xray \
 		-v "$config_file:/etc/xray/config.json:ro" "$image_id" \
-		run -test -c /etc/xray/config.json; then
+		run -test -c /etc/xray/config.json 2>&1); then
+		[[ -z "$diagnostics" ]] || printf '%s\n' "$diagnostics" >&2
 		echo -e "${RED}The target Xray image rejected the configuration.${NC}" >&2
 		return 1
 	fi
@@ -822,8 +692,6 @@ validate_xray_config() {
 
 wait_for_xray_image() {
 	local expected_image=$1 config_file=$2
-	local state image status restart_count previous_restart_count="" health
-	local deadline=$((SECONDS + 30))
 	local stats_api=0
 	if jq -e '
         (.api.services // [] | index("StatsService") != null) and
@@ -831,17 +699,24 @@ wait_for_xray_image() {
 	' "$config_file" >/dev/null 2>&1; then
 		stats_api=1
 	fi
+	wait_for_stable_container xray_server "$expected_image" "$stats_api"
+}
 
+wait_for_stable_container() {
+	local container=$1 expected_image=$2 stats_api=${3:-0}
+	local state image status restart_count previous_restart_count="" health
+	local deadline=$((SECONDS + 30))
 	while ((SECONDS < deadline)); do
 		if ! state=$(timeout 3s $SUDO docker inspect --type container -f \
 			'{{.Image}} {{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
-			xray_server 2>/dev/null); then
+			"$container" 2>/dev/null); then
 			# The daemon may still be replacing the named container.
 			previous_restart_count=""
 			sleep 1
 			continue
 		fi
 		read -r image status restart_count health <<<"$state"
+		if [[ -z "$expected_image" && -n "$image" ]]; then expected_image=$image; fi
 		if [[ "$image" == "$expected_image" && ("$status" == "exited" || "$status" == "dead") ]]; then
 			return 1
 		fi
@@ -866,11 +741,13 @@ wait_for_proxy_image() {
 	case $service in
 	xray) wait_for_xray_image "$image_id" server.jsonc ;;
 	hysteria) (cd .. && wait_for_hysteria "$image_id") ;;
+	ssserver) wait_for_stable_container ssserver "$image_id" ;;
+	*) return 1 ;;
 	esac
 }
 
 finish_proxy_image_change() {
-	# The EXIT trap runs inside apply_proxy_image_change and holds the quota lock.
+	# The EXIT trap runs inside apply_proxy_image_change while the service directory is current.
 	local rc=$1 restored=1
 	if [[ "$rollback_needed" -eq 1 ]]; then
 		echo -e "${YELLOW}Restoring the previous $service_name deployment...${NC}" >&2
@@ -906,9 +783,15 @@ apply_proxy_image_change() (
 	local container_id old_state old_image="" old_running="" target_id work_dir
 	local rollback_needed=0 launch_attempted=0 compose_changed=0 override
 	local -a compose_files=(-f docker-compose.yml)
-	cd "$service" || return 1
+	local directory=$service
+	[[ "$service" != ssserver ]] || directory=shadowsocks
+	cd "$directory" || return 1
 	if [[ ! -f docker-compose.yml ]]; then
 		echo -e "${RED}$service_name requires docker-compose.yml.${NC}" >&2
+		return 1
+	fi
+	if [[ "$service" == ssserver && ! -f server.json ]]; then
+		echo -e "${RED}Shadowsocks requires server.json.${NC}" >&2
 		return 1
 	fi
 	if [[ "$service" == xray && ! -f server.jsonc ]]; then
@@ -1019,8 +902,22 @@ update_xray() {
 	change_xray_image "$XRAY_DOCKER_IMAGE" 1
 }
 
+change_shadowsocks_image() {
+	ensure_docker_compose || return 1
+	apply_proxy_image_change ssserver Shadowsocks ssserver "$@" || return
+
+	local version
+	if version=$(timeout 5s $SUDO docker exec ssserver ssserver --version 2>/dev/null |
+		awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^v?[0-9]+\.[0-9]+/) { print $i; break } }') &&
+		[[ -n "$version" ]]; then
+		printf 'Shadowsocks version: %s\n' "$version"
+	else
+		echo -e "${YELLOW}Could not read the running Shadowsocks version.${NC}" >&2
+	fi
+}
+
 update_shadowsocks() {
-	update_container "ssserver" "shadowsocks" "${SS_DOCKER_IMAGE%%:*}" "latest"
+	change_shadowsocks_image "$SS_DOCKER_IMAGE" 1
 }
 
 update_hysteria() {
@@ -1096,117 +993,49 @@ change_container_version() {
 		return 1
 	fi
 
-	if [[ "$dir" == "xray" ]]; then
-		change_xray_image "${base_image}:${target_version}" 0
-		return
-	fi
-	if [[ "$dir" == "hysteria" ]]; then
-		change_hysteria_image "${base_image}:${target_version}" 0
-		return
-	fi
-
-	local new_image="${base_image}:${target_version}"
-
-	echo -e "Changing image to: ${YELLOW}${new_image}${NC}..."
-
-	if ! ensure_docker_compose; then
-		return 1
-	fi
-
-	local tmp_file backup_file
-	make_temp_file tmp_file || return 1
-	make_temp_file backup_file || return 1
-	cp -p "$dir/docker-compose.yml" "$backup_file" || return 1
-
-	if ! compose_service_image "$service" "$dir/docker-compose.yml" "$new_image" >"$tmp_file"; then
-		rm -f "$tmp_file" "$backup_file"
-		echo -e "${RED}Failed to update docker-compose.yml.${NC}"
-		return 1
-	fi
-	apply_preserved_file_metadata "$dir/docker-compose.yml" "$tmp_file"
-	mv "$tmp_file" "$dir/docker-compose.yml" || return 1
-
-	echo "Pulling new image version..."
-	if (cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" pull &&
-		$SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d); then
-		rm -f "$backup_file"
-		echo -e "${GREEN}Successfully changed version to: ${target_version}${NC}"
-		return 0
-	fi
-
-	echo -e "${RED}Failed to apply new version. Rolling back...${NC}"
-	restore_compose_and_restart "$dir" "$backup_file" || true
-	rm -f "$backup_file"
-	return 1
+	case "$dir" in
+	xray) change_xray_image "${base_image}:${target_version}" 0 ;;
+	hysteria) change_hysteria_image "${base_image}:${target_version}" 0 ;;
+	shadowsocks) change_shadowsocks_image "${base_image}:${target_version}" 0 ;;
+	esac
 }
 
 restore_container() {
-	local service_name=$1
-	local container_name=$2
-	local dir=$3
-	local links_file=$4
-	local link_type=$5
-
-	echo -e "\n${YELLOW}Restoring ${service_name} deployment...${NC}"
-
-	# Check if container already exists
-	if $SUDO docker ps -a -q -f name="^/${container_name}$" | grep -q .; then
-		echo -e "${YELLOW}${service_name} container already exists. Checking status...${NC}"
-		if $SUDO docker ps -q -f name="^/${container_name}$" | grep -q .; then
-			echo -e "${GREEN}${service_name} container is already running!${NC}"
-			return 0
-		else
-			echo -e "${YELLOW}Container exists but is stopped. Starting...${NC}"
-			(cd "$dir" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" start) || return 1
-			echo -e "${GREEN}${service_name} container started successfully!${NC}"
-			return 0
-		fi
-	fi
-
-	(
-		cd "$dir" || return 1
-		echo -e "${YELLOW}Starting ${service_name} container...${NC}"
-		if $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d; then
-			echo -e "${GREEN}${service_name} container has been restored and started!${NC}"
-			echo "Your existing configuration and links are preserved."
-			if [[ -f "$links_file" ]]; then
-				echo -e "\n${GREEN}Your ${link_type} links:${NC}"
-				while IFS= read -r line; do
-					[ -z "$line" ] && continue
-					echo "$line"
-					echo
-				done <"$links_file"
-			fi
-		else
-			echo -e "${RED}Failed to start ${service_name} container.${NC}"
-			return 1
-		fi
-
-	) || return 1
-}
-
-restore_xray() {
-	restore_container "Xray" "xray_server" "xray" "vless_links.txt" "VLESS"
-}
-
-restore_shadowsocks() {
-	restore_container "Shadowsocks" "ssserver" "shadowsocks" "ss_links.txt" "SS"
-}
-
-restore_hysteria() {
+	local label=$1 container=$2 directory=$3 service=$4
 	local existing running
-	existing=$($SUDO docker ps -aq -f 'name=^/hysteria$') || return 1
+	existing=$($SUDO docker ps -aq -f "name=^/${container}\$") || return 1
 	if [[ -n "$existing" ]]; then
 		running=$($SUDO docker inspect --type container -f '{{.State.Running}}' "$existing") || return 1
 		if [[ "$running" == true ]]; then
-			echo "Hysteria 2 is already running."
+			echo "$label is already running."
 			return 0
 		fi
-		(cd hysteria && $SUDO "${DOCKER_COMPOSE_CMD[@]}" start) || return 1
+		(cd "$directory" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" start) || return 1
 	else
-		(cd hysteria && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d) || return 1
+		(cd "$directory" && $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d) || return 1
 	fi
-	wait_for_hysteria && show_hysteria_links
+	if ! (cd "$directory" && wait_for_proxy_image "$service" ""); then
+		echo "$label failed to become ready. Check the container logs." >&2
+		return 1
+	fi
+	echo "$label is ready."
+	case "$service" in
+	xray) show_links ;;
+	ssserver) show_ss_links ;;
+	hysteria) show_hysteria_links ;;
+	esac
+}
+
+restore_xray() {
+	restore_container Xray xray_server xray xray
+}
+
+restore_shadowsocks() {
+	restore_container Shadowsocks ssserver shadowsocks ssserver
+}
+
+restore_hysteria() {
+	restore_container "Hysteria 2" hysteria hysteria hysteria
 }
 
 restore_deployment() {
@@ -1245,6 +1074,13 @@ restore_deployment() {
 	if [[ -f "hysteria/docker-compose.yml" && -f "hysteria/config/hysteria.yaml" ]]; then
 		HYSTERIA_CONFIG_EXISTS=1
 		echo -e "${GREEN}✓ Hysteria 2 configuration found${NC}"
+		echo "  - hysteria/docker-compose.yml"
+		echo "  - hysteria/config/hysteria.yaml"
+		if [[ -f hysteria/hysteria_links.txt ]]; then
+			echo "  - hysteria/hysteria_links.txt"
+		fi
+	else
+		echo -e "${RED}✗ Hysteria 2 configuration not found${NC}"
 	fi
 
 	echo ""
@@ -2220,6 +2056,12 @@ change_xray_reality_target() {
 	with_xray_quota_lock apply_xray_reality_target "$image_id" "$tunnel_port" "$REALITY_TARGET" "${REALITY_SERVER_NAMES[@]}"
 }
 
+reload_xray_if_running() {
+	local running=$1 image_id=$2 config_file=$3
+	[[ "$running" == true ]] || return 0
+	reload_xray_container && wait_for_xray_image "$image_id" "$config_file"
+}
+
 apply_xray_reality_target() {
 	local image_id=$1 tunnel_port=$2 reality_target=$3
 	shift 3
@@ -2227,6 +2069,15 @@ apply_xray_reality_target() {
 	local config_file="xray/server.jsonc" links_file="xray/vless_links.txt"
 	local fallback_address="${reality_target%:*}" fallback_port="${reality_target##*:}"
 	local tunnel_target="127.0.0.1:${tunnel_port}"
+
+	# Recheck under the quota lock after the interactive target probe.
+	local state running
+	state=$($SUDO docker inspect --type container -f '{{.Image}} {{.State.Running}}' xray_server) || return 1
+	case "$state" in
+	"$image_id true") running=true ;;
+	"$image_id false") running=false ;;
+	*) echo "Xray image or state changed during the probe. Retry the target change." >&2; return 1 ;;
+	esac
 
 	local server_names_json
 	server_names_json=$(jq -nc '$ARGS.positional' --args "${server_names[@]}") || return 1
@@ -2282,22 +2133,27 @@ apply_xray_reality_target() {
 		return 1
 	fi
 
-	checkpoint_xray_quota_usage
-	echo "Restarting Xray with the new Reality target..."
-	if ! reload_xray_container || ! wait_for_xray_image "$image_id" "$config_file" ||
+	if [[ "$running" == true ]]; then
+		checkpoint_xray_quota_usage
+		echo "Restarting Xray with the new Reality target..."
+	fi
+	if ! reload_xray_if_running "$running" "$image_id" "$config_file" ||
 		{ [[ -n "$tmp_links" ]] && ! mv "$tmp_links" "$links_file"; }; then
 		rm -f "$tmp_links"
-		if cp -p "$config_backup" "$config_file" && reload_xray_container &&
-			wait_for_xray_image "$image_id" "$config_file"; then
+		if cp -p "$config_backup" "$config_file" &&
+			reload_xray_if_running "$running" "$image_id" "$config_file"; then
 			echo -e "${RED}Reality target change failed. The previous configuration was restored.${NC}"
 		else
-			echo -e "${RED}Could not restore the previous running Xray configuration.${NC}" >&2
+			echo -e "${RED}Could not restore the previous Xray configuration.${NC}" >&2
 		fi
 		return 1
 	fi
 
 	rm -f "$config_backup"
 	echo -e "${GREEN}Xray Reality target changed successfully to ${reality_target}.${NC}"
+	if [[ "$running" == false ]]; then
+		echo "Xray is stopped. The new target will take effect on the next start."
+	fi
 	if [[ -n "$tmp_links" ]]; then
 		echo -e "${YELLOW}Saved VLESS links were updated with SNI ${server_names[0]}.${NC}"
 	fi
@@ -2308,7 +2164,7 @@ apply_xray_reality_target() {
 install_shadowsocks() (
 	local num_users ss_port enable_ss_ipv6 SS_LISTEN_ADDR SS_METHOD SERVER_PSK
 	local ss_users_args USER_PSKS USER_LABELS i user_psk default_label user_label ss_users_json
-	local SERVER_ADDR REMARKS start_confirm LINKS server_uri_host fragment_url PASSWORD BASE64 link
+	local SERVER_ADDR REMARKS start_confirm server_uri_host fragment_url BASE64
 
 	echo -e "${YELLOW}Starting Shadowsocks (ss-2022) installation...${NC}"
 
@@ -2417,13 +2273,8 @@ EOL
         "users": $users
       }' >server.json || return 1
 
-	echo -e "${GREEN}Configuration files created successfully!${NC}"
-	echo "--- docker-compose.yml ---"
-	cat docker-compose.yml
-	echo "--------------------------"
-	echo "--- server.json ---"
-	cat server.json
-	echo "-------------------"
+	echo "Shadowsocks configuration preview"
+	echo "Shadowsocks: $SS_LISTEN_ADDR port $ss_port, $SS_METHOD, $num_users user(s)"
 
 	# Prompt for server IP/domain and remarks
 	while true; do
@@ -2433,8 +2284,17 @@ EOL
 	read -p "Enter a remarks name for this server: " REMARKS || return 1
 	REMARKS=${REMARKS:-shadowsocks_rust}
 
-	read -p "Is the configuration correct? Do you want to start the container? [Y/n]: " start_confirm || return 1
+	read -r -p "Save the deployment and start Shadowsocks? [Y/n] (n discards the configuration): " start_confirm || return 1
 	if [[ -z "$start_confirm" || "$start_confirm" == "y" || "$start_confirm" == "Y" ]]; then
+		server_uri_host=$(format_uri_host "$SERVER_ADDR") || return 1
+		for i in "${!USER_PSKS[@]}"; do
+			user_psk=${USER_PSKS[$i]}
+			user_label=${USER_LABELS[$i]}
+			fragment_url=$(url_encode_component "${REMARKS}-${user_label}") || return 1
+			BASE64=$(base64url_encode "${SS_METHOD}:${SERVER_PSK}:${user_psk}") || return 1
+			printf 'ss://%s@%s:%s#%s\n' "$BASE64" "$server_uri_host" "$ss_port" "$fragment_url" || return 1
+		done >ss_links.txt || return 1
+
 		cd -- "$deployment_directory" || return 1
 		mv -nT -- "$staging" shadowsocks || return 1
 		if [[ -d "$staging" ]]; then
@@ -2443,35 +2303,18 @@ EOL
 		fi
 		staging=""
 		cd shadowsocks || return 1
-		if $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d; then
+		if $SUDO "${DOCKER_COMPOSE_CMD[@]}" up -d && wait_for_stable_container ssserver ""; then
 			echo -e "${GREEN}Shadowsocks container has been started!${NC}"
 			echo "Remember to open port ${ss_port} (TCP & UDP) in your server's firewall."
 
 			echo -e "\n${GREEN}SS Links:${NC}"
-			LINKS=""
-			local server_uri_host
-			server_uri_host=$(format_uri_host "$SERVER_ADDR")
-			for i in "${!USER_PSKS[@]}"; do
-				user_psk=${USER_PSKS[$i]}
-				user_label=${USER_LABELS[$i]}
-				local fragment_url
-				fragment_url=$(url_encode_component "${REMARKS}-${user_label}")
-				PASSWORD="${SERVER_PSK}:${user_psk}"
-				BASE64=$(base64url_encode "${SS_METHOD}:${PASSWORD}")
-				link="ss://${BASE64}@${server_uri_host}:${ss_port}#${fragment_url}"
-				echo "$link"
-				LINKS+="$link\n"
-			done
-
-			echo -e "\nSaving links to ss_links.txt..."
-			printf "%b" "$LINKS" >ss_links.txt || return 1
-			echo "Links saved successfully!"
+			cat ss_links.txt
 		else
-			echo -e "${RED}Failed to start Shadowsocks container.${NC}"
+			echo "Shadowsocks failed to become ready. Settings and links were saved. Use Restore deployment after fixing startup." >&2
 			return 1
 		fi
 	else
-		echo -e "${RED}Container start cancelled.${NC}"
+		echo "Shadowsocks installation cancelled. No configuration was saved."
 	fi
 )
 
@@ -6130,7 +5973,10 @@ remove_shadowsocks_user() {
 		echo "$((idx + 1))) $(jq -r '.name' <<<"${users[$idx]}")"
 	done
 
-	read -p "Select user to remove [1-${#users[@]}]: " sel || return 1
+	local sel
+	echo "0) Cancel & Go Back"
+	read -r -p "Select user to remove [0-${#users[@]}]: " sel || return 1
+	[[ "$sel" != 0 ]] || return 0
 	if ! sel=$(parse_decimal_range "$sel" 1 "${#users[@]}"); then
 		echo -e "${RED}Invalid selection.${NC}"
 		return 1
