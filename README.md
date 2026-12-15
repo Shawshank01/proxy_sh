@@ -15,7 +15,7 @@ This shell script installs and manages Docker containers for Xray (VLESS-XHTTP-R
 - **Per-User Anniversary Billing Cycle**: Each user cycle starts from their account creation timestamp and rolls monthly (with end-of-month clamping).
 - **Quota Management Menu**: Check/apply quotas, reset user usage, change user limits, and view automatic check scheduler status.
 - **Shadowsocks (2022) Install**: Deploys ssserver-rust (2022-blake3-chacha20-poly1305) with multi-user support.
-- **IPv6 Support**: Optional dual-stack listening for both Xray and Shadowsocks.
+- **IPv6 Support**: Optional dual-stack listening for Xray and Shadowsocks, plus dual-stack UDP listening and IPv6 server addresses for Hysteria 2.
 - **REALITY Fallback Hardening**: Routes failed REALITY handshakes through a loopback-only Xray Tunnel (`dokodemo-door`) with a fixed destination.
 - **Outbound Safety & `finalRules`**: Complies with Xray's `FinalRuleObject` on the Freedom outbound, blocking SMTP port 25 to prevent abuse, enforcing socket-level IP blocks, and guaranteeing safe fallback and API tunnel access.
 - **Secure Key Generation**: Automatically generates a private/public key pair (`x25519`) and UUIDs for the configuration.
@@ -102,7 +102,7 @@ Import the saved link in a client that supports its protocol.
   - Wildcards from the certificate are ignored (not supported by Xray). If only wildcards are present, the script will ask you for concrete hostnames.
 
 > [!TIP]
-> Remember to open **443 (TCP & UDP)** for Xray and the configured Shadowsocks listening port (TCP & UDP) in your server's firewall.
+> Remember to open **443 (TCP & UDP)** for Xray, the configured **UDP** port (default **443**, plus **80/tcp** or **443/tcp** when using ACME) for Hysteria 2, and the configured Shadowsocks listening port (**TCP & UDP**) in your server's firewall.
 
 ## Troubleshooting
 
@@ -132,6 +132,16 @@ If you cannot establish a proxy connection or services fail to start, check the 
   sudo docker logs -f ssserver
   ```
 
+- **View Hysteria 2 logs:**
+
+  ```bash
+  sudo docker logs --tail 100 hysteria
+  ```
+
+  ```bash
+  sudo docker logs -f hysteria
+  ```
+
 - **View logs via Docker Compose:**
 
   ```bash
@@ -140,6 +150,10 @@ If you cannot establish a proxy connection or services fail to start, check the 
   
   ```bash
   cd shadowsocks && sudo docker compose logs -f
+  ```
+
+  ```bash
+  cd hysteria && sudo docker compose logs -f
   ```
 
 ### 2. Checking Automatic Quota Check Logs
@@ -178,7 +192,7 @@ sudo ss -tulpn | grep -E ':(443|80)\b'
 
 If a newly released upstream Xray version introduces regressions or protocol handshake issues, you can pin or downgrade to a proven stable version (such as `26.7.28`):
 
-1. Run `./proxy.sh`.
+1. Run `proxy.sh`.
 2. Select **`3) Update / Change version of existing container`**.
 3. Select **`2) Downgrade / Change container version`**.
 4. Choose **`1) Xray`** and input the target version tag (e.g., `26.7.28`).
